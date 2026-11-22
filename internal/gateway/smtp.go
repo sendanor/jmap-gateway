@@ -27,7 +27,7 @@ func smtpFailure(err error, rejected string) string {
 	return "serverUnavailable"
 }
 
-func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from string, to []string, raw []byte, transport smtpTransport, dsn *dsnOptions) sendOutcome {
+func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from string, to []string, raw []byte, transport smtpTransport, dsn *dsnOptions, beforeCommit func(map[string]string) error) sendOutcome {
 	conn, closeConn, err := dial(ctx, config.Address)
 	if err != nil {
 		return sendOutcome{failure: "serverUnavailable"}
@@ -105,6 +105,11 @@ func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from 
 	}
 	if _, err := writer.Write(raw); err != nil {
 		return sendOutcome{failure: "serverUnavailable"}
+	}
+	// DotWriter.Close sends the end-of-DATA marker. The connection is closed
+	// without that marker if the recovery checkpoint cannot be written.
+	if beforeCommit != nil && beforeCommit(replies) != nil {
+		return sendOutcome{failure: "serverFail", description: "Submission ledger requires operator recovery"}
 	}
 	if err := writer.Close(); err != nil {
 		var reply *textproto.Error

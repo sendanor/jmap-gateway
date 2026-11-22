@@ -68,11 +68,14 @@ func (op *operation) refreshDeliveryReports() {
 				ids[entry.MessageIDKey] = key
 			}
 		}
+		// A pending reservation with recorded RCPT replies made it to the
+		// durable checkpoint before DATA completion. Only a DSN can reconcile it.
+		if entry.ReportKey != "" && (entry.Status == "accepted" ||
+			entry.Status == "pending" && len(entry.AcceptedReplies) != 0) {
+			keys[entry.ReportKey] = key
+		}
 		if entry.Status != "accepted" {
 			continue
-		}
-		if entry.ReportKey != "" {
-			keys[entry.ReportKey] = key
 		}
 		for _, report := range entry.DeliveryReports {
 			stored[report.BlobID] = true
@@ -109,6 +112,7 @@ func (op *operation) refreshDeliveryReports() {
 		return cmp.Compare(a.UID, b.UID)
 	})
 	var next map[string]submissionRecord
+	recovered := false
 	for _, email := range candidates[:min(len(candidates), maxDeliveryReportsPerScan)] {
 		data, failure := op.readRaw(email)
 		if failure != "" {
@@ -148,6 +152,10 @@ func (op *operation) refreshDeliveryReports() {
 		if next == nil {
 			next = maps.Clone(ledger.records)
 		}
+		if entry.Status == "pending" {
+			entry.Status = "accepted"
+			recovered = true
+		}
 		entry.DeliveryReports = append(slices.Clone(entry.DeliveryReports), submissionReport{
 			BlobID: "b-" + email.ID[2:], Received: email.Received, Outcomes: outcomes, MDN: kind == "disposition-notification",
 		})
@@ -161,6 +169,10 @@ func (op *operation) refreshDeliveryReports() {
 		ledger.records = next
 		if visible, err := ledger.persist(); err != nil && !visible {
 			ledger.records = previous
+		}
+		if recovered {
+			// Revisit MDNs that could not be matched while a submission was pending.
+			clear(checked)
 		}
 	}
 }

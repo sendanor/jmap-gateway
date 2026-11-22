@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/base64"
+	"io"
 	"mime/quotedprintable"
 	"net/mail"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/emersion/go-imap/v2"
 	"github.com/emersion/go-imap/v2/imapserver"
+	"github.com/emersion/go-imap/v2/imapserver/imapmemserver"
 )
 
 const reportRecipient = "to+dsn@example.test"
@@ -354,5 +356,154 @@ func TestInternationalReportParts(t *testing.T) {
 		recipientKey: {Delivered: "yes", Reply: "250 2.0.0 Käsitelty"},
 	}) {
 		t.Fatalf("unexpected international DSN: %q %v", envid, outcomes)
+	}
+}
+
+func TestRecoverSMTPAcceptanceFromTrustedDSN(t *testing.T) {
+	for _, test := range []struct {
+		name, action, status, delivered string
+		checkpointFailure               bool
+	}{
+		{"delivered after lost final reply", "delivered", "2.0.0", "yes", false},
+		{"permanent failure after lost final reply", "failed", "5.1.1", "no", false},
+		{"delay after lost final reply", "delayed", "4.0.0", "unknown", false},
+		{"checkpoint write failure", "delivered", "2.0.0", "", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cfg.SMTPDeliveryNotifications, cfg.SMTPDeliveryReportMailbox = true, "Plain"
+			cert, ca := testTLS(t)
+			var readOnly atomic.Bool
+			readOnly.Store(true)
+			var user *imapmemserver.User
+			cfg.IMAP.Address, user = serveTestIMAP(t, cfg.IMAP, cert, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}},
+				func(session imapserver.Session) imapserver.Session { return reportFolderSession{session, &readOnly} })
+			cfg.IMAP.CAFile, cfg.SMTP.CAFile = ca, ca
+			var relay *smtpFixture
+			cfg.SMTP.Address, relay = serveTestSMTP(t, cfg.SMTP, cert, "dsn-lost-reply")
+			g, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = g.Close() }()
+			call := func(method string, args object) object {
+				t.Helper()
+				args["accountId"] = cfg.AccountID
+				result := gatewayCalls(t, g, cfg.Token, [3]any{method, args, "verify"})[0]
+				if result.Name != method {
+					t.Fatalf("%s returned %v", method, result)
+				}
+				return result.Args
+			}
+			before := call("EmailSubmission/get", object{})["state"]
+			draft := draftFixture(mailboxID(cfg.AccountID, "Drafts"), cfg.IdentityEmail)
+			email := call("Email/set", object{"create": object{"draft": draft}})["created"].(map[string]any)["draft"].(map[string]any)["id"]
+			envelope := testEnvelope(cfg.IdentityEmail, reportRecipient, "plain@example.test")
+			notify := "SUCCESS,FAILURE"
+			envelope.To[0].Parameters = map[string]*string{"NOTIFY": &notify}
+			submit := func() object {
+				return call("EmailSubmission/set", object{"create": object{
+					"send": object{"emailId": email, "identityId": identityID, "envelope": envelope},
+				}})
+			}
+			if test.checkpointFailure {
+				rename := g.ledger.files.rename
+				writes := 0
+				g.ledger.files.rename = func(source, destination string) error {
+					writes++
+					if writes == 2 {
+						return os.ErrPermission
+					}
+					return rename(source, destination)
+				}
+			}
+			failure := submit()["notCreated"].(map[string]any)["send"].(map[string]any)
+			if failure["type"] != "serverFail" {
+				t.Fatalf("submission failure: %v", failure)
+			}
+			smtpErr := <-relay.done
+			if test.checkpointFailure {
+				if smtpErr != io.EOF || len(relay.received) != 0 || !g.ledger.failed {
+					t.Fatalf("SMTP DATA committed despite failed checkpoint: %v", smtpErr)
+				}
+			} else if smtpErr != nil || len(relay.received) != 1 {
+				t.Fatalf("SMTP fixture did not receive DATA: %v", smtpErr)
+			}
+			key, ok := strings.CutPrefix(<-relay.mailFrom, "FROM:<"+cfg.IdentityEmail+"> ENVID=")
+			if !ok || key == "" {
+				t.Fatal("SMTP report identifier was absent")
+			}
+			if err := g.Close(); err != nil {
+				t.Fatal(err)
+			}
+			g, err = New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := "Final-Recipient: rfc822; " + reportRecipient + "\r\nAction: " + test.action + "\r\nStatus: " + test.status + "\r\n"
+			appendReport := func(folder, key, fields string) {
+				t.Helper()
+				raw := reportFixture(key, fields)
+				if _, err := user.Append(folder, reportLiteral{strings.NewReader(raw)}, &imap.AppendOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			appendReport("INBOX", key, target)
+			appendReport("Plain", key+"wrong", target)
+			appendReport("Plain", key, strings.Replace(target, reportRecipient, "unrelated@example.test", 1))
+			if !test.checkpointFailure {
+				// An MDN alone cannot confirm transaction acceptance, even when it
+				// arrives before a valid DSN.
+				wire, err := mail.ReadMessage(strings.NewReader(<-relay.received))
+				if err != nil {
+					t.Fatal(err)
+				}
+				mdn := mdnFixture(wire.Header.Get("Message-Id"), reportRecipient, "displayed")
+				if _, err := user.Append("Plain", reportLiteral{strings.NewReader(mdn)}, &imap.AppendOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			query := func() []any {
+				return call("EmailSubmission/query", object{"filter": object{"emailIds": []any{email}}})["ids"].([]any)
+			}
+			if ids := query(); len(ids) != 0 || submit()["notCreated"].(map[string]any)["send"].(map[string]any)["type"] != "serverFail" {
+				t.Fatalf("unconfirmed acceptance became visible or replayable: %v", ids)
+			}
+			appendReport("Plain", key, target)
+			ids := query()
+			if test.checkpointFailure {
+				if len(ids) != 0 {
+					t.Fatalf("insufficient checkpoint allowed recovery: %v", ids)
+				}
+				return
+			}
+			if len(ids) != 1 {
+				t.Fatalf("DSN did not recover exactly one submission: %v", ids)
+			}
+			id := ids[0]
+			change := call("EmailSubmission/changes", object{"sinceState": before})
+			if !reflect.DeepEqual(change["created"], []any{id}) {
+				t.Fatalf("missing recovery change: %v", change)
+			}
+			row := call("EmailSubmission/get", object{"ids": ids})["list"].([]any)[0].(map[string]any)
+			statuses := row["deliveryStatus"].(map[string]any)
+			first := statuses[reportRecipient].(map[string]any)
+			second := statuses["plain@example.test"].(map[string]any)
+			if first["delivered"] != test.delivered || first["displayed"] != "yes" || second["delivered"] != "unknown" ||
+				len(row["dsnBlobIds"].([]any)) != 1 || len(row["mdnBlobIds"].([]any)) != 1 {
+				t.Fatalf("recovery conflated acceptance, delivery, or display: %v", row)
+			}
+			replayed := submit()["created"].(map[string]any)["send"].(map[string]any)
+			if replayed["id"] != id {
+				t.Fatalf("replay changed submission id: %v", replayed)
+			}
+			if err := g.Close(); err != nil {
+				t.Fatal(err)
+			}
+			g, err = New(cfg)
+			if err != nil || !reflect.DeepEqual(query(), ids) {
+				t.Fatalf("recovered acceptance did not survive restart: %v", err)
+			}
+		})
 	}
 }

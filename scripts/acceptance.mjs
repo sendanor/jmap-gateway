@@ -21,7 +21,8 @@ const destroySubmission = scenario === "destroy-submission";
 const writeDraftHeaders = scenario === "draft-headers";
 const forwardAttachment = scenario === "forward-attachment";
 const explicitEnvelope = scenario === "explicit-envelope";
-const requestDSN = scenario === "dsn-envelope";
+const recoverDSN = scenario === "smtp-ambiguous-dsn";
+const requestDSN = scenario === "dsn-envelope" || recoverDSN;
 const orcptType = process.env.JMAP_ORCPT_TYPE ?? "rfc822";
 const multipleRecipients = explicitEnvelope || scenario === "derived-envelope";
 const secondRecipient = process.env.JMAP_SECOND_RECIPIENT;
@@ -31,7 +32,7 @@ assert.ok(recipient, "Set JMAP_RECIPIENT to a controlled address");
 assert.ok(emulator || (token && sessionUrl.protocol === "https:"),
   "Set JMAP_TOKEN and use an HTTPS session URL");
 assert.ok(["delivery", "post-submit-actions", "derived-envelope", "explicit-envelope", "dsn-envelope", "stored-email", "creation-ids", "draft-autosave", "query-ties", "get-contract", "destroy-submission", "draft-headers", "forward-attachment",
-  "smtp-rejection", "smtp-unavailable", "imap-unavailable", "smtp-ambiguous"].includes(scenario));
+  "smtp-rejection", "smtp-unavailable", "imap-unavailable", "smtp-ambiguous", "smtp-ambiguous-dsn"].includes(scenario));
 assert.ok(!(fileAfterSend || multipleRecipients || requestDSN || sendStored || reuseCreationIDs || autosaveDraft || syncQueryTies || checkGetContract || destroySubmission || writeDraftHeaders || forwardAttachment) || !emulator, "This scenario requires the gateway");
 if (multipleRecipients) assert.ok(secondRecipient && secondRecipient !== recipient, "Set a second controlled recipient");
 if (explicitEnvelope) assert.ok(visibleRecipient && ![recipient, secondRecipient].includes(visibleRecipient), "Set a separate To header address");
@@ -362,20 +363,29 @@ async function replay(id = emailId) {
   }, "replay"]]);
   return result(response, "replay", "EmailSubmission/set");
 }
-if (["smtp-rejection", "smtp-unavailable", "smtp-ambiguous"].includes(scenario)) {
+if (["smtp-rejection", "smtp-unavailable", "smtp-ambiguous", "smtp-ambiguous-dsn"].includes(scenario)) {
   const expected = {
     "smtp-rejection": "invalidRecipients",
     "smtp-unavailable": "serverUnavailable",
     "smtp-ambiguous": "serverFail",
+    "smtp-ambiguous-dsn": "serverFail",
   }[scenario];
   assert.equal(outcome.notCreated?.submit?.type, expected);
   assert.ok(!outcome.created?.submit);
   if (scenario === "smtp-rejection") {
     assert.deepEqual(outcome.notCreated.submit.invalidRecipients, [recipient]);
   }
-  if (scenario === "smtp-ambiguous") {
+  if (scenario === "smtp-ambiguous" || recoverDSN) {
     assert.match(outcome.notCreated.submit.description, /acceptance is unknown/);
     assert.match((await replay()).notCreated?.retry?.description ?? "", /blocked from resubmission/);
+    if (recoverDSN) {
+      assert.ok(process.env.JMAP_DSN_CHECKPOINT);
+      const found = await call([["EmailSubmission/query", { accountId, filter: { emailIds: [emailId] } }, "unconfirmed"]]);
+      assert.deepEqual(result(found, "unconfirmed", "EmailSubmission/query").ids, []);
+      await writeFile(process.env.JMAP_DSN_CHECKPOINT, JSON.stringify({
+        emailId, identityId: identity.id, envelope, state: outcome.oldState,
+      }), { mode: 0o600 });
+    }
     console.log(`Uncertain ${marker}`);
   }
   console.log(`Verified ${scenario}`);

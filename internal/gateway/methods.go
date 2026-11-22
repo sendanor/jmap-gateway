@@ -219,6 +219,7 @@ func submissionObject(entry submissionRecord) object {
 }
 
 func (op *operation) submissions() map[string]submissionRecord {
+	op.refreshDeliveryReports()
 	entries := make(map[string]submissionRecord)
 	for _, entry := range op.g.ledger.records {
 		if entry.Status == "accepted" {
@@ -628,7 +629,18 @@ func (op *operation) submit(raw json.RawMessage) (string, object) {
 	if l.save() != nil {
 		return fail("serverFail", "Submission could not be reserved")
 	}
-	outcome := sendSMTP(op.ctx, op.g.config.SMTP, op.g.smtpTLS, entry.From, prepared.recipients, prepared.wire, prepared.transport, entry.effectiveDSN())
+	var beforeCommit func(map[string]string) error
+	if entry.ReportKey != "" {
+		beforeCommit = func(replies map[string]string) error {
+			entry.AcceptedReplies = replies
+			l.records[prepared.key] = entry
+			return l.save()
+		}
+	}
+	outcome := sendSMTP(op.ctx, op.g.config.SMTP, op.g.smtpTLS, entry.From, prepared.recipients, prepared.wire, prepared.transport, entry.effectiveDSN(), beforeCommit)
+	if l.failed {
+		return fail(outcome.failure, outcome.description)
+	}
 	if outcome.uncertain {
 		return fail("serverFail", "SMTP acceptance is unknown. This message is blocked from resubmission")
 	}

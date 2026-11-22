@@ -59,11 +59,16 @@ def main():
         if not args.mdn:
             args.event_checkpoint.write_text(event["id"])
 
+    recovered = "emailId" in saved
+    if recovered:
+        submission_id, = call("EmailSubmission/query", filter={"emailIds": [saved["emailId"]]})["ids"]
+    else:
+        submission_id = saved["submissionId"]
     changes = call("EmailSubmission/changes", sinceState=saved["state"])
-    assert changes["updated"] == [saved["submissionId"]]
+    assert changes["created" if recovered else "updated"] == [submission_id]
     if args.event_checkpoint:
         assert event_state == changes["newState"]
-    submission, = call("EmailSubmission/get", ids=[saved["submissionId"]])["list"]
+    submission, = call("EmailSubmission/get", ids=[submission_id])["list"]
     assert submission["deliveryStatus"][recipient]["delivered"] == ("yes" if action == "delivered" else "unknown")
     assert submission["deliveryStatus"][recipient]["displayed"] == ("yes" if args.mdn else "unknown")
     blob, = submission["dsnBlobIds"]
@@ -75,7 +80,13 @@ def main():
             return response.read()
 
     message = BytesParser(policy=policy.default).parsebytes(download(blob))
-    assert matching_report(message, saved["reportKey"], recipient, action)
+    report_key = submission["envelope"]["mailFrom"]["parameters"]["ENVID"]
+    assert report_key.startswith("jmap-")
+    assert matching_report(message, saved.get("reportKey", report_key), recipient, action)
+    if recovered:
+        replay = {field: saved[field] for field in ("emailId", "identityId", "envelope")}
+        result = call("EmailSubmission/set", create={"replay": replay})
+        assert result["created"]["replay"]["id"] == submission_id
     if args.mdn:
         mdn_blob, = submission["mdnBlobIds"]
         source = re.sub(rb"\r?\n", b"\r\n", args.mdn.read_bytes())
@@ -83,6 +94,7 @@ def main():
     repeated = call("EmailSubmission/changes", sinceState=changes["newState"])
     assert repeated["updated"] == [] and repeated["newState"] == changes["newState"]
     print("Verified correlated delivery status, submission delta and report download"
+          + (", including recovered SMTP acceptance and replay" if recovered else "")
           + (", including MDN disposition" if args.mdn else "")
           + (", with EventSource state" if args.event_checkpoint else ""))
 

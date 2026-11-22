@@ -140,7 +140,7 @@ func smtpConversation(conn net.Conn, config Upstream, cert *tls.Config, failure 
 			if secured {
 				extensions := "250-smtp.example.test\r\n"
 				switch failure {
-				case "dsn":
+				case "dsn", "dsn-lost-reply":
 					extensions += "250-DSN\r\n"
 				case "size":
 					extensions += "250-SIZE 80\r\n"
@@ -200,7 +200,7 @@ func smtpConversation(conn net.Conn, config Upstream, cert *tls.Config, failure 
 			if failure == strings.ToLower(command) {
 				return reply("550 rejected")
 			}
-			if command == "RCPT" && failure == "dsn" {
+			if command == "RCPT" && (failure == "dsn" || failure == "dsn-lost-reply") {
 				if strings.HasPrefix(args, "TO:<plain@") {
 					err = reply("251 2.1.5 Will forward")
 				} else {
@@ -228,7 +228,7 @@ func smtpConversation(conn net.Conn, config Upstream, cert *tls.Config, failure 
 			}
 			fixture.received <- body.String()
 			switch failure {
-			case "lost-reply":
+			case "lost-reply", "dsn-lost-reply":
 				return nil
 			case "after-data":
 				return reply("451 temporary failure")
