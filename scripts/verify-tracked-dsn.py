@@ -34,6 +34,7 @@ def main():
         session = json.load(response)
     account = config["AccountID"]
     recipient = os.environ["JMAP_RECIPIENT"]
+    action = os.environ.get("JMAP_EXPECT_DSN_ACTION", "delivered")
 
     def call(method, **values):
         request = Request(session["apiUrl"], headers={**auth, "Content-Type": "application/json"}, data=json.dumps({
@@ -63,7 +64,7 @@ def main():
     if args.event_checkpoint:
         assert event_state == changes["newState"]
     submission, = call("EmailSubmission/get", ids=[saved["submissionId"]])["list"]
-    assert submission["deliveryStatus"][recipient]["delivered"] == "yes"
+    assert submission["deliveryStatus"][recipient]["delivered"] == ("yes" if action == "delivered" else "unknown")
     assert submission["deliveryStatus"][recipient]["displayed"] == ("yes" if args.mdn else "unknown")
     blob, = submission["dsnBlobIds"]
     def download(blob_id):
@@ -74,7 +75,7 @@ def main():
             return response.read()
 
     message = BytesParser(policy=policy.default).parsebytes(download(blob))
-    assert matching_report(message, saved["reportKey"], recipient)
+    assert matching_report(message, saved["reportKey"], recipient, action)
     if args.mdn:
         mdn_blob, = submission["mdnBlobIds"]
         source = re.sub(rb"\r?\n", b"\r\n", args.mdn.read_bytes())

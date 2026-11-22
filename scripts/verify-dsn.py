@@ -1,27 +1,47 @@
 """Verify the Postfix delivery report for the dsn-envelope acceptance scenario."""
 
 import argparse
+import base64
 from email import policy
 from email.parser import BytesParser
 import imaplib
 import json
 import os
 from pathlib import Path
+import quopri
+import re
 import ssl
 import time
 from urllib.parse import urlsplit
 
 
-def matching_report(message, envelope_id, recipient):
+def report_fields(part):
+    if part.get_content_type() == "message/delivery-status":
+        return part.get_payload()
+    if part.get_content_type() != "message/global-delivery-status":
+        return []
+    _, _, raw = part.as_bytes(policy=policy.SMTPUTF8).partition(b"\r\n\r\n")
+    transfer = part.get("Content-Transfer-Encoding", "").lower()
+    if transfer == "base64":
+        raw = base64.b64decode(raw)
+    elif transfer == "quoted-printable":
+        raw = quopri.decodestring(raw)
+    return [BytesParser(policy=policy.SMTPUTF8).parsebytes(block, headersonly=True)
+            for block in re.split(rb"\r?\n\r?\n", raw)]
+
+
+def matching_report(message, envelope_id, recipient, action="delivered"):
     for part in message.walk():
-        if part.get_content_type() != "message/delivery-status":
-            continue
-        fields = part.get_payload()
-        if fields[0].get("Original-Envelope-Id") != envelope_id:
+        fields = report_fields(part)
+        if not fields or fields[0].get("Original-Envelope-Id") != envelope_id:
             continue
         for result in fields[1:]:
-            address = result.get("Final-Recipient", "").partition(";")[2].strip()
-            if address == recipient and result.get("Action") == "delivered" and result.get("Status", "").startswith("2."):
+            address_field = result.get("Original-Recipient") or result.get("Final-Recipient", "")
+            kind, _, address = address_field.partition(";")
+            address = address.strip()
+            if kind.lower() == "utf-8":
+                address = re.sub(r"\\x\{([0-9A-Fa-f]{2,6})\}", lambda match: chr(int(match[1], 16)), address)
+            if address == recipient and result.get("Action") == action and result.get("Status", "").startswith("2."):
                 return True
     return False
 
@@ -38,6 +58,7 @@ def main():
     envelope_id = (json.loads(args.checkpoint.read_text())["reportKey"] if args.checkpoint
                    else f"JMAP DSN =+ {subject.split()[-1]}")
     recipient = os.environ["JMAP_RECIPIENT"]
+    action = os.environ.get("JMAP_EXPECT_DSN_ACTION", "delivered")
     deadline = time.monotonic() + 20
     with imaplib.IMAP4_SSL(address.hostname, address.port, ssl_context=tls, timeout=10) as client:
         client.login(upstream["Username"], upstream["Password"])
@@ -50,14 +71,14 @@ def main():
                 status, fields = client.uid("FETCH", uid, "(BODY.PEEK[])")
                 assert status == "OK"
                 raw = next(part[1] for part in fields if isinstance(part, tuple))
-                if matching_report(BytesParser(policy=policy.default).parsebytes(raw), envelope_id, recipient):
+                if matching_report(BytesParser(policy=policy.default).parsebytes(raw), envelope_id, recipient, action):
                     matches += 1
             if matches:
                 assert matches == 1
                 print("Verified a correlated SMTP delivery report through sender IMAP")
                 return
             time.sleep(0.5)
-    raise AssertionError("No correlated delivered SMTP report reached the sender's IMAP inbox")
+    raise AssertionError("No correlated SMTP report with the expected action reached the sender's IMAP inbox")
 
 
 if __name__ == "__main__":

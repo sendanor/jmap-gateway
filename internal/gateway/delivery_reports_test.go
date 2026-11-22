@@ -1,6 +1,8 @@
 package gateway
 
 import (
+	"encoding/base64"
+	"mime/quotedprintable"
 	"net/mail"
 	"os"
 	"reflect"
@@ -94,6 +96,8 @@ func TestMDNFields(t *testing.T) {
 	for _, test := range []string{
 		strings.Replace(raw, "Final-Recipient:", "X-Missing-Recipient:", 1),
 		strings.Replace(raw, "Final-Recipient: rfc822;", "Final-Recipient: unknown;", 1),
+		mdnFixture(id, "ääni@example.test", "displayed"),
+		strings.Replace(mdnFixture(id, `\x{D800}@example.test`, "displayed"), "rfc822;", "utf-8;", 1),
 		strings.Replace(raw, id, "sample@example.test", 1),
 		strings.Replace(raw, id, "<invalid>", 1),
 		strings.Replace(raw, "manual-action", "invalid-action", 1),
@@ -300,5 +304,55 @@ func TestMDNWithoutStoredReply(t *testing.T) {
 	row := submissionObject(entry)
 	if !reflect.DeepEqual(row["mdnBlobIds"], []string{"b-report"}) || row["deliveryStatus"].(object) != nil {
 		t.Fatalf("report fabricated SMTP reply evidence: %v", row)
+	}
+}
+
+func TestInternationalReportParts(t *testing.T) {
+	const recipient = "ää+to@bücher.example"
+	const recipientKey = "ää+to@xn--bcher-kva.example"
+	const id = "<lähetys@example.test>"
+	mdn := mdnFixture(id, recipient, "displayed")
+	mdn = strings.Replace(mdn, "message/disposition-notification", "message/global-disposition-notification", 1)
+	mdn = strings.Replace(mdn, "Final-Recipient: rfc822;", "Final-Recipient: utf-8;", 1)
+	prefix, fields, _ := strings.Cut(mdn, "message/global-disposition-notification\r\n\r\n")
+	fields, _, _ = strings.Cut(fields, "\r\n--test--")
+	prefix += "message/global-disposition-notification\r\n"
+	qp := new(strings.Builder)
+	writer := quotedprintable.NewWriter(qp)
+	_, _ = writer.Write([]byte(fields))
+	_ = writer.Close()
+	for _, test := range []struct{ transfer, encoded string }{
+		{"8bit", fields},
+		{"base64", base64.StdEncoding.EncodeToString([]byte(fields))},
+		{"quoted-printable", qp.String()},
+	} {
+		raw := prefix + "Content-Transfer-Encoding: " + test.transfer + "\r\n\r\n" + test.encoded + "\r\n--test--\r\n"
+		kind, body := readReport([]byte(raw))
+		message, outcomes := parseDispositionFields(body)
+		if kind != "disposition-notification" || message != reportMessageIDKey(id) ||
+			!reflect.DeepEqual(outcomes, map[string]reportOutcome{recipientKey: {Displayed: true}}) {
+			t.Fatalf("%s MDN parsed as %q %q %#v", test.transfer, kind, message, outcomes)
+		}
+	}
+	for _, test := range []struct{ transfer, encoded string }{
+		{"invalid", fields},
+		{"base64", "!"},
+		{"8bit", "\xff"},
+	} {
+		raw := prefix + "Content-Transfer-Encoding: " + test.transfer + "\r\n\r\n" + test.encoded + "\r\n--test--\r\n"
+		if kind, body := readReport([]byte(raw)); kind != "" || body != nil {
+			t.Fatalf("accepted invalid %s MIME report", test.transfer)
+		}
+	}
+
+	dsn := reportFixture("track", "Original-Recipient: utf-8; "+`\x{E4}\x{E4}\x{2B}to@b\x{FC}cher.example`+
+		"\r\nFinal-Recipient: rfc822; forwarded@example.test\r\nAction: delivered\r\nStatus: 2.0.0\r\n"+
+		"Diagnostic-Code: smtp; 250 2.0.0 Käsitelty\r\n")
+	dsn = strings.Replace(dsn, "message/delivery-status", "message/global-delivery-status", 1)
+	envid, outcomes := parseDeliveryReport([]byte(dsn))
+	if envid != "track" || !reflect.DeepEqual(outcomes, map[string]reportOutcome{
+		recipientKey: {Delivered: "yes", Reply: "250 2.0.0 Käsitelty"},
+	}) {
+		t.Fatalf("unexpected international DSN: %q %v", envid, outcomes)
 	}
 }

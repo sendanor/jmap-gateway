@@ -12,6 +12,7 @@ import (
 
 func TestDSNParameterValidation(t *testing.T) {
 	const recipient = "to+dsn@example.test"
+	longORCPT := strings.Repeat("+", 64) + "@" + strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 59)
 	for _, test := range []struct {
 		key, value, recipient string
 	}{
@@ -21,6 +22,7 @@ func TestDSNParameterValidation(t *testing.T) {
 		{"ENVID", "", ""},
 		{"ENVID", "x\r\nDATA", ""},
 		{"ENVID", strings.Repeat("+", 34), ""},
+		{"ORCPT", "utf-8;" + longORCPT, longORCPT},
 		{"NOTIFY", "SUCCESS", ""},
 		{"NOTIFY", "NEVER,FAILURE", recipient},
 		{"NOTIFY", "SUCCESS,success", recipient},
@@ -28,7 +30,8 @@ func TestDSNParameterValidation(t *testing.T) {
 		{"ORCPT", "rfc822;" + recipient, ""},
 		{"ORCPT", "rfc822 " + recipient, recipient},
 		{"ORCPT", "rfc822;different@example.test", recipient},
-		{"ORCPT", "utf-8;" + recipient, recipient},
+		{"ORCPT", "utf-8;other@example.test", recipient},
+		{"ORCPT", "rfc822;ääni@example.test", "ääni@example.test"},
 		{"SIZE", "8000", ""},
 	} {
 		if _, valid := dsnParameters(map[string]*string{test.key: &test.value}, test.recipient); valid {
@@ -167,5 +170,29 @@ func TestLedgerRejectsUnalignedDSNOptions(t *testing.T) {
 	}
 	if _, err := openLedger(dir, "account"); err == nil || err.Error() != "invalid submission record" {
 		t.Fatalf("unexpected invalid ledger response: %v", err)
+	}
+}
+
+func TestSMTPDSNUnitext(t *testing.T) {
+	const address = "ää+to=tag@bücher.example"
+	for _, test := range []struct {
+		native bool
+		wire   string
+	}{
+		{true, `ää\x{2B}to\x{3D}tag@bücher.example`},
+		{false, `\x{E4}\x{E4}\x{2B}to\x{3D}tag@b\x{FC}cher.example`},
+	} {
+		got := smtpDSNParameters(map[string]string{"ORCPT": "utf-8;" + address}, test.native)
+		if got != " ORCPT=utf-8;"+test.wire {
+			t.Fatalf("unexpected SMTP ORCPT: %q", got)
+		}
+		if decoded, ok := decodeUnitext(test.wire); !ok || decoded != address {
+			t.Fatalf("unexpected decoded ORCPT: %q", decoded)
+		}
+	}
+	for _, invalid := range []string{`\X{E4}`, `\x{E4`, `\x{4}`, `\x{0E4}`, `\x{Z4}`, `\x{D800}`, `\x{41}`} {
+		if got, ok := decodeUnitext(invalid); ok {
+			t.Fatalf("decoded malformed %q as %q", invalid, got)
+		}
 	}
 }

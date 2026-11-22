@@ -22,6 +22,7 @@ const writeDraftHeaders = scenario === "draft-headers";
 const forwardAttachment = scenario === "forward-attachment";
 const explicitEnvelope = scenario === "explicit-envelope";
 const requestDSN = scenario === "dsn-envelope";
+const orcptType = process.env.JMAP_ORCPT_TYPE ?? "rfc822";
 const multipleRecipients = explicitEnvelope || scenario === "derived-envelope";
 const secondRecipient = process.env.JMAP_SECOND_RECIPIENT;
 const visibleRecipient = explicitEnvelope ? process.env.JMAP_HEADER_RECIPIENT : recipient;
@@ -298,7 +299,7 @@ const envelope = explicitEnvelope ? {
   rcptTo: [secondRecipient, recipient].map(email => ({ email, parameters: null })),
 } : requestDSN ? {
   mailFrom: { email: identity.email, parameters: { envid: envelopeID, ret: "hdrs" } },
-  rcptTo: [{ email: recipient, parameters: { notify: "failure,success", orcpt: `rfc822;${recipient}` } }],
+  rcptTo: [{ email: recipient, parameters: { notify: "failure,success", orcpt: `${orcptType};${recipient}` } }],
 } : null;
 let creation = ["Email/set", { accountId, create: { message: draft } }, "create"];
 if (sendStored) {
@@ -437,7 +438,7 @@ if (!emulator) {
       assert.equal(reportKey, envelopeID);
     }
     assert.equal(record.envelope.mailFrom.parameters.RET, "HDRS");
-    assert.deepEqual(record.envelope.rcptTo[0].parameters, { NOTIFY: "SUCCESS,FAILURE", ORCPT: `rfc822;${recipient}` });
+    assert.deepEqual(record.envelope.rcptTo[0].parameters, { NOTIFY: "SUCCESS,FAILURE", ORCPT: `${orcptType};${recipient}` });
     console.log("Verified JMAP DSN advertisement, SMTP acceptance and decoded envelope options");
   }
   assert.equal((await replay()).created?.retry?.id, submitted);

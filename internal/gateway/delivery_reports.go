@@ -4,16 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"encoding/base64"
 	"io"
 	"maps"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net/mail"
 	"net/textproto"
 	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const maxDeliveryReportsPerScan = 32
@@ -168,22 +171,32 @@ func readReport(raw []byte) (string, []byte) {
 		return "", nil
 	}
 	kind, args, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
-	reportType := strings.ToLower(args["report-type"])
+	reportType := strings.TrimPrefix(strings.ToLower(args["report-type"]), "global-")
 	if err != nil || kind != "multipart/report" || (reportType != "delivery-status" && reportType != "disposition-notification") {
 		return "", nil
 	}
 	parts := multipart.NewReader(message.Body, args["boundary"])
 	for {
-		part, err := parts.NextPart()
+		part, err := parts.NextRawPart()
 		if err != nil {
 			return "", nil
 		}
 		kind, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
-		if kind != "message/"+reportType {
+		if kind != "message/"+reportType && kind != "message/global-"+reportType {
 			continue
 		}
-		body, err := io.ReadAll(part)
-		if err != nil {
+		var reader io.Reader = part
+		switch strings.ToLower(part.Header.Get("Content-Transfer-Encoding")) {
+		case "", "7bit", "8bit", "binary":
+		case "base64":
+			reader = base64.NewDecoder(base64.StdEncoding, reader)
+		case "quoted-printable":
+			reader = quotedprintable.NewReader(reader)
+		default:
+			return "", nil
+		}
+		body, err := io.ReadAll(reader)
+		if err != nil || !utf8.Valid(body) {
 			return "", nil
 		}
 		return reportType, bytes.TrimRight(body, "\r\n")
@@ -247,8 +260,17 @@ func reportRecipientKey(fields textproto.MIMEHeader) string {
 		address = fields.Get("Final-Recipient")
 	}
 	kind, value, ok := strings.Cut(address, ";")
-	key, valid := smtpAddressKey(strings.TrimSpace(value))
-	if !ok || !valid || !strings.EqualFold(strings.TrimSpace(kind), "rfc822") {
+	value = strings.TrimSpace(value)
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "rfc822":
+		ok = ok && !containsEightBit([]byte(value))
+	case "utf-8":
+		value, ok = decodeUnitext(value)
+	default:
+		return ""
+	}
+	key, valid := smtpAddressKey(value)
+	if !ok || !valid {
 		return ""
 	}
 	return key
@@ -257,7 +279,11 @@ func reportRecipientKey(fields textproto.MIMEHeader) string {
 func reportMessageIDKey(value string) string {
 	value, enclosed := strings.CutPrefix(strings.TrimSpace(value), "<")
 	value, closed := strings.CutSuffix(value, ">")
-	if !enclosed || !closed || !validMessageID(value) {
+	valid := validMessageID(value)
+	if containsEightBit([]byte(value)) {
+		_, valid = smtpAddressKey(value)
+	}
+	if !enclosed || !closed || !valid {
 		return ""
 	}
 	return digest(value)

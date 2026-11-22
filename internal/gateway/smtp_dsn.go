@@ -3,7 +3,9 @@ package gateway
 import (
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type dsnOptions struct {
@@ -40,7 +42,7 @@ func dsnParameters(input map[string]*string, recipient string) (map[string]strin
 	params := make(map[string]string, len(input))
 	for supplied, text := range input {
 		name := strings.ToUpper(supplied)
-		if text == nil || containsEightBit([]byte(supplied)) || containsEightBit([]byte(*text)) || params[name] != "" {
+		if text == nil || containsEightBit([]byte(supplied)) || (name != "ORCPT" && containsEightBit([]byte(*text))) || params[name] != "" {
 			return nil, false
 		}
 		value := *text
@@ -62,10 +64,15 @@ func dsnParameters(input map[string]*string, recipient string) (map[string]strin
 			}
 		case "ORCPT":
 			kind, address, ok := strings.Cut(value, ";")
-			if recipient == "" || !ok || !strings.EqualFold(kind, "rfc822") || address != recipient {
+			kind = strings.ToLower(kind)
+			if recipient == "" || !ok || address != recipient ||
+				(kind != "utf-8" && (kind != "rfc822" || containsEightBit([]byte(address)))) {
 				return nil, false
 			}
-			value = "rfc822;" + address
+			value = kind + ";" + address
+			if len("ORCPT="+encodeORCPT(value, true)) > 500 {
+				return nil, false
+			}
 		default:
 			return nil, false
 		}
@@ -112,14 +119,63 @@ func encodeXtext(value string) string {
 	return encoded.String()
 }
 
-func smtpDSNParameters(params map[string]string) string {
+func smtpDSNParameters(params map[string]string, nativeUTF8 bool) string {
 	var out strings.Builder
 	for _, key := range sortedKeys(params) {
 		value := params[key]
-		if key == "ENVID" || key == "ORCPT" {
+		switch key {
+		case "ORCPT":
+			value = encodeORCPT(value, nativeUTF8)
+		case "ENVID":
 			value = encodeXtext(value)
 		}
 		out.WriteString(" " + key + "=" + value)
 	}
 	return out.String()
+}
+
+func encodeORCPT(value string, nativeUTF8 bool) string {
+	if address, ok := strings.CutPrefix(value, "utf-8;"); ok {
+		return "utf-8;" + encodeUnitext(address, nativeUTF8)
+	}
+	return encodeXtext(value)
+}
+
+// RFC 6533 uses Unicode escapes for characters reserved by ORCPT.
+func encodeUnitext(value string, nativeUTF8 bool) string {
+	var out strings.Builder
+	for _, r := range value {
+		if r == '+' || r == '=' || r == '\\' || r <= ' ' || r == 127 || r > 127 && !nativeUTF8 {
+			out.WriteString(`\x{` + strings.ToUpper(strconv.FormatInt(int64(r), 16)) + "}")
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
+}
+
+func decodeUnitext(value string) (string, bool) {
+	var out strings.Builder
+	for {
+		plain, suffix, escaped := strings.Cut(value, "\\")
+		out.WriteString(plain)
+		if !escaped {
+			return out.String(), true
+		}
+		hex, remaining, closed := strings.Cut(strings.TrimPrefix(suffix, "x{"), "}")
+		if !strings.HasPrefix(suffix, "x{") || !closed || len(hex) < 2 || len(hex) > 6 ||
+			hex[0] == '0' || strings.IndexFunc(hex, func(r rune) bool {
+			return !strings.ContainsRune("0123456789ABCDEFabcdef", r)
+		}) >= 0 {
+			return "", false
+		}
+		point, _ := strconv.ParseUint(hex, 16, 32)
+		r := rune(point)
+		if !utf8.ValidRune(r) || r < 128 && !strings.ContainsRune("+="+"\\", r) {
+			// Other ASCII escapes cannot occur in a supported mailbox.
+			return "", false
+		}
+		out.WriteRune(r)
+		value = remaining
+	}
 }

@@ -58,8 +58,9 @@ func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from 
 		}
 	}
 	var parameters string
+	smtpUTF8, _ := client.Extension("SMTPUTF8")
 	if transport.utf8 {
-		if supported, _ := client.Extension("SMTPUTF8"); !supported {
+		if !smtpUTF8 {
 			return sendOutcome{failure: "forbiddenToSend", description: "SMTP relay does not support SMTPUTF8"}
 		}
 		parameters += " SMTPUTF8"
@@ -76,7 +77,7 @@ func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from 
 		if supported, _ := client.Extension("DSN"); !supported {
 			return sendOutcome{failure: "forbiddenToSend", description: "SMTP relay does not support DSN"}
 		}
-		parameters += smtpDSNParameters(dsn.sender())
+		parameters += smtpDSNParameters(dsn.sender(), smtpUTF8)
 	}
 	if err := smtpMail(client, from, parameters); err != nil {
 		return sendOutcome{failure: smtpFailure(err, "forbiddenMailFrom")}
@@ -84,7 +85,7 @@ func sendSMTP(ctx context.Context, config Upstream, tlsConfig *tls.Config, from 
 	var rejected []string
 	replies := make(map[string]string, len(to))
 	for index, recipient := range to {
-		code, message, err := smtpCommand(client, 25, "RCPT TO:<%s>%s", recipient, smtpDSNParameters(dsn.recipient(index)))
+		code, message, err := smtpCommand(client, 25, "RCPT TO:<%s>%s", recipient, smtpDSNParameters(dsn.recipient(index), smtpUTF8))
 		if err != nil {
 			if failure := smtpFailure(err, "invalidRecipients"); failure != "invalidRecipients" {
 				return sendOutcome{failure: failure}
