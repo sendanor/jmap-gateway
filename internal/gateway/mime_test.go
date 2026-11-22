@@ -176,3 +176,45 @@ func TestCharsetDecodeFailuresAndLimit(t *testing.T) {
 		t.Fatalf("character-set expansion exceeded the limit: %q", failure)
 	}
 }
+
+func TestMIMERelatedRootAndDownloadableAttachments(t *testing.T) {
+	first := "Content-Type: text/plain\r\nContent-ID: <help@example.test>\r\n\r\nA related resource"
+	root := "Content-Type: text/html\r\nContent-Disposition: attachment; filename=root.html\r\n" +
+		"Content-ID: <root@example.test>\r\n\r\n<p>Root HTML</p>"
+	image := "Content-Type: image/png\r\nContent-ID: <image@example.test>\r\n\r\nImage resource"
+	file := "Content-Type: application/octet-stream\r\nContent-Disposition: attachment\r\n\r\nDownloadable file"
+	wrapped := "Content-Type: multipart/mixed; boundary=file\r\nContent-Disposition: attachment\r\n\r\n" +
+		"--file\r\nContent-Type: application/octet-stream\r\n\r\nDownloadable component\r\n--file--"
+	inline := "Content-Type: image/png\r\nContent-Disposition: inline\r\n\r\nImage inline"
+	for _, test := range []struct {
+		name, media, start string
+		parts              []string
+		plain, html, files int
+		downloadable       bool
+	}{
+		{"start", "related", `; start="<root@example.test>"`, []string{first, image, root}, 0, 1, 2, false},
+		{"default", "related", "", []string{first, image}, 1, 0, 1, false},
+		{"missing start", "related", `; start="<missing@example.test>"`, []string{first, image}, 1, 0, 1, false},
+		{"download", "related", "", []string{first, image, file}, 1, 0, 2, true},
+		{"download wrapper", "related", "", []string{first, wrapped}, 1, 0, 1, true},
+		{"inline in mixed", "mixed", "", []string{first, inline}, 1, 0, 1, false},
+		{"unmarked in mixed", "mixed", "", []string{first, image}, 1, 0, 1, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw := "MIME-Version: 1.0\r\nContent-Type: multipart/" + test.media + "; boundary=parts" + test.start + "\r\n\r\n" +
+				"--parts\r\n" + strings.Join(test.parts, "\r\n--parts\r\n") + "\r\n--parts--\r\n"
+			model, failure := parseMIME([]byte(raw), "e-test")
+			if failure != "" {
+				t.Fatalf("MIME parse failed: %s", failure)
+			}
+			if len(model.plain) != test.plain || len(model.html) != test.html || len(model.attachments) != test.files ||
+				model.messageRecord(getArgs{})["hasAttachment"] != test.downloadable {
+				t.Fatalf("unexpected MIME projection: %v", model.messageRecord(getArgs{}))
+			}
+			if test.name == "start" && (model.html[0].Data["partId"] != "1_3" || model.attachments[0].Data["partId"] != "1_1" ||
+				model.attachments[1].Data["partId"] != "1_2" || string(model.attachments[1].Octets) != "Image resource") {
+				t.Fatal("presentation changed MIME order, IDs or file bytes")
+			}
+		})
+	}
+}

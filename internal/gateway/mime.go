@@ -67,7 +67,10 @@ type bodyPart struct {
 	Value   []byte
 	Octets  []byte
 	Problem bool
-	depth   int
+
+	depth        int
+	children     []*bodyPart
+	relatedStart string
 }
 
 type mimeMessage struct {
@@ -77,6 +80,7 @@ type mimeMessage struct {
 	plain, html, attachments      []*bodyPart
 	parts                         map[string]*bodyPart
 	headerUTF8, invalidHeaderUTF8 bool
+	hasAttachment                 bool
 }
 
 type mimeBudget struct {
@@ -108,11 +112,12 @@ func parseMIMEWithBudget(raw []byte, email string, depth int, budget *mimeBudget
 	limited.N = int64(len(raw))
 	header := message.Header{Header: rawHeader}
 	result := &mimeMessage{header: parsed.Header, rawHeader: header, parts: make(map[string]*bodyPart)}
-	part, ok := result.walk(header, reader, "1", email, "text/plain", depth, false, budget)
+	part, ok := result.walk(header, reader, "1", email, "text/plain", depth, budget)
 	if !ok {
 		return nil, "serverFail"
 	}
 	result.structure = part
+	result.classifyParts(part, false, false, false)
 	return result, ""
 }
 
@@ -127,7 +132,7 @@ func partBlobID(container, part string) string {
 	}
 }
 
-func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fallbackType string, depth int, attached bool, budget *mimeBudget) (*bodyPart, bool) {
+func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fallbackType string, depth int, budget *mimeBudget) (*bodyPart, bool) {
 	budget.parts++
 	if depth > maxMIMEDepth || budget.parts > maxMIMEParts {
 		budget.exhausted = true
@@ -150,7 +155,6 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 	if name == "" {
 		name = params["name"]
 	}
-	attached = attached || disposition == "attachment" || name != ""
 	var languages []string
 	for _, language := range strings.Split(header.Get("Content-Language"), ",") {
 		if tag := strings.TrimSpace(language); tag != "" {
@@ -164,10 +168,11 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 		"partId": id, "blobId": partBlobID(email, id), "type": mediaType,
 		"charset": nullable(charsetName), "name": nullable(name),
 		"headers":     headers,
-		"disposition": nullable(disposition), "cid": nullable(strings.Trim(header.Get("Content-Id"), "<>")),
+		"disposition": nullable(disposition), "cid": nullable(strings.Trim(strings.TrimSpace(header.Get("Content-Id")), "<>")),
 		"language": languages, "location": nullable(header.Get("Content-Location")),
 	}}
 	if strings.HasPrefix(mediaType, "multipart/") {
+		part.relatedStart = strings.Trim(strings.TrimSpace(params["start"]), "<>")
 		reader := textproto.NewMultipartReader(body, params["boundary"])
 		childType := "text/plain"
 		if mediaType == "multipart/digest" {
@@ -183,10 +188,11 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 			if child == nil {
 				return nil, false
 			}
-			p, ok := m.walk(message.Header{Header: child.Header}, child, id+"_"+strconv.Itoa(index), email, childType, depth+1, attached, budget)
+			p, ok := m.walk(message.Header{Header: child.Header}, child, id+"_"+strconv.Itoa(index), email, childType, depth+1, budget)
 			if !ok {
 				return nil, false
 			}
+			part.children = append(part.children, p)
 			children = append(children, p.Data)
 		}
 		part.Data["subParts"] = children
@@ -222,6 +228,33 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 		}
 	}
 	m.parts[id] = part
+	return part, true
+}
+
+func (m *mimeMessage) classifyParts(part *bodyPart, attached, resource, relatedRoot bool) {
+	mediaType := part.Data["type"].(string)
+	disposition := part.Data["disposition"]
+	resource = resource && disposition != "attachment"
+	attached = attached || !relatedRoot && (disposition == "attachment" || part.Data["name"] != nil)
+	if strings.HasPrefix(mediaType, "multipart/") {
+		root := -1
+		if mediaType == "multipart/related" {
+			root = 0
+			if part.relatedStart != "" {
+				for i, child := range part.children {
+					if child.Data["cid"] == part.relatedStart {
+						root = i
+						break
+					}
+				}
+			}
+		}
+		for i, child := range part.children {
+			dependent := root >= 0 && i != root
+			m.classifyParts(child, attached || dependent, resource || dependent, i == root)
+		}
+		return
+	}
 	switch {
 	case !attached && mediaType == "text/plain":
 		m.plain = append(m.plain, part)
@@ -229,8 +262,8 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 		m.html = append(m.html, part)
 	default:
 		m.attachments = append(m.attachments, part)
+		m.hasAttachment = m.hasAttachment || disposition != "inline" && !resource
 	}
-	return part, true
 }
 
 func textValue(value []byte) string {
@@ -303,7 +336,7 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 	}
 	headers := rawHeaders(m.rawHeader.Fields())
 	record := object{
-		"preview": preview, "hasAttachment": len(m.attachments) > 0,
+		"preview": preview, "hasAttachment": m.hasAttachment,
 		"textBody": partList(m.plain), "htmlBody": partList(m.html), "attachments": partList(m.attachments),
 		"bodyStructure": partObject(m.structure.Data, a), "bodyValues": values, "headers": headers,
 	}

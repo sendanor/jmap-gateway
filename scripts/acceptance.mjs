@@ -20,6 +20,7 @@ const checkGetContract = scenario === "get-contract";
 const destroySubmission = scenario === "destroy-submission";
 const writeDraftHeaders = scenario === "draft-headers";
 const forwardAttachment = scenario === "forward-attachment";
+const relatedAttachments = scenario === "related-attachments";
 const explicitEnvelope = scenario === "explicit-envelope";
 const recoverDSN = scenario === "smtp-ambiguous-dsn";
 const requestDSN = scenario === "dsn-envelope" || recoverDSN;
@@ -31,9 +32,9 @@ const visibleRecipient = explicitEnvelope ? process.env.JMAP_HEADER_RECIPIENT : 
 assert.ok(recipient, "Set JMAP_RECIPIENT to a controlled address");
 assert.ok(emulator || (token && sessionUrl.protocol === "https:"),
   "Set JMAP_TOKEN and use an HTTPS session URL");
-assert.ok(["delivery", "post-submit-actions", "derived-envelope", "explicit-envelope", "dsn-envelope", "stored-email", "creation-ids", "draft-autosave", "query-ties", "get-contract", "destroy-submission", "draft-headers", "forward-attachment",
+assert.ok(["delivery", "post-submit-actions", "derived-envelope", "explicit-envelope", "dsn-envelope", "stored-email", "creation-ids", "draft-autosave", "query-ties", "get-contract", "destroy-submission", "draft-headers", "forward-attachment", "related-attachments",
   "smtp-rejection", "smtp-unavailable", "imap-unavailable", "smtp-ambiguous", "smtp-ambiguous-dsn"].includes(scenario));
-assert.ok(!(fileAfterSend || multipleRecipients || requestDSN || sendStored || reuseCreationIDs || autosaveDraft || syncQueryTies || checkGetContract || destroySubmission || writeDraftHeaders || forwardAttachment) || !emulator, "This scenario requires the gateway");
+assert.ok(!(fileAfterSend || multipleRecipients || requestDSN || sendStored || reuseCreationIDs || autosaveDraft || syncQueryTies || checkGetContract || destroySubmission || writeDraftHeaders || forwardAttachment || relatedAttachments) || !emulator, "This scenario requires the gateway");
 if (multipleRecipients) assert.ok(secondRecipient && secondRecipient !== recipient, "Set a second controlled recipient");
 if (explicitEnvelope) assert.ok(visibleRecipient && ![recipient, secondRecipient].includes(visibleRecipient), "Set a separate To header address");
 
@@ -125,6 +126,69 @@ if (checkGetContract) {
 }
 const marker = `JMAP acceptance ${randomUUID()}`;
 const body = `This message verifies ${marker}.`;
+if (relatedAttachments) {
+  const subject = `Related ${marker}`;
+  const image = "iVBORw0KGgo=";
+  const related = [
+    'Content-Type: multipart/related; boundary=related; type="text/html"; start="<root@fixture.test>"', "",
+    "--related", "Content-Type: image/png", "Content-ID: <image@fixture.test>",
+    "Content-Transfer-Encoding: base64", "", image,
+    "--related", "Content-Type: text/plain", "Content-Disposition: inline", "", "Auxiliary resource",
+    "--related", "Content-Type: text/html", "Content-ID: <root@fixture.test>",
+    "Content-Disposition: attachment; filename=root.html", "",
+    '<p>Selected body <img src="cid:image@fixture.test" alt="image"></p>', "--related--",
+  ];
+  const mixed = ["Content-Type: multipart/mixed; boundary=mixed", "", "--mixed", ...related,
+    "--mixed", "Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=report.bin",
+    "", "report data", "--mixed--",
+  ];
+  async function upload(parts) {
+    const response = await fetch(session.uploadUrl.replace("{accountId}", accountId), {
+      method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "message/rfc822" },
+      body: [`Subject: ${subject}`, "MIME-Version: 1.0", ...parts, ""].join("\r\n"),
+      redirect: "error", signal: AbortSignal.timeout(90000),
+    });
+    assert.equal(response.status, 201);
+    return (await response.json()).blobId;
+  }
+  const [relatedBlob, mixedBlob] = await Promise.all([upload(related), upload(mixed)]);
+  const imported = await call([["Email/import", { accountId, emails: {
+    related: { blobId: relatedBlob, mailboxIds: { [inbox]: true } },
+    mixed: { blobId: mixedBlob, mailboxIds: { [inbox]: true } },
+  } }, "related-import"]]);
+  const { related: relatedMail, mixed: mixedMail } = result(imported, "related-import", "Email/import").created;
+  const properties = ["textBody", "htmlBody", "attachments", "hasAttachment", "bodyValues"];
+  const projection = { accountId, properties, fetchHTMLBodyValues: true };
+  const observed = await call([
+    ["Email/get", { ...projection, ids: [relatedMail.id, mixedMail.id] }, "related-get"],
+    ["Email/parse", { ...projection, blobIds: [relatedBlob, mixedBlob] }, "related-parse"],
+    ["Email/query", { accountId, filter: { subject, hasAttachment: false } }, "related-inline"],
+    ["Email/query", { accountId, filter: { subject, hasAttachment: true } }, "related-download"],
+  ]);
+  assert.deepEqual(result(observed, "related-inline", "Email/query").ids, [relatedMail.id]);
+  assert.deepEqual(result(observed, "related-download", "Email/query").ids, [mixedMail.id]);
+  const stored = result(observed, "related-get", "Email/get").list;
+  const parsed = result(observed, "related-parse", "Email/parse").parsed;
+  for (const [id, blob, files, hasAttachment] of [[relatedMail.id, relatedBlob, 2, false], [mixedMail.id, mixedBlob, 3, true]]) {
+    for (const record of [stored.find((message) => message.id === id), parsed[blob]]) {
+      assert.equal(record.hasAttachment, hasAttachment);
+      assert.deepEqual(record.textBody, []);
+      const [root] = record.htmlBody;
+      assert.equal(record.htmlBody.length, 1);
+      assert.equal(root.cid, "root@fixture.test");
+      assert.match(record.bodyValues[root.partId].value, /Selected body/);
+      assert.equal(record.attachments.length, files);
+      assert.equal(record.attachments[0].cid, "image@fixture.test");
+    }
+  }
+  const { blobId } = stored.find((message) => message.id === relatedMail.id).attachments[0];
+  const download = session.downloadUrl.replace("{accountId}", accountId).replace("{blobId}", blobId)
+    .replace("{name}", "inline.png").replace("{type}", "image%2Fpng");
+  const response = await request(download);
+  assert.equal(response.status, 200);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(image, "base64"));
+  console.log("Verified multipart/related root selection, download flags and exact resource bytes");
+}
 if (syncQueryTies) {
   const subject = `Query ties ${marker}`;
   async function uploadFixture(prefix) {

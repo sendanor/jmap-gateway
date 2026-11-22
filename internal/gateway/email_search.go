@@ -42,7 +42,7 @@ func (q *emailQuery) contentCondition(property string, input json.RawMessage) (f
 		q.needsMIME = true
 		return func(email *emailMeta) bool {
 			s := &q.content
-			return s.load(email) && (len(s.mime.attachments) > 0) == *expected
+			return s.load(email) && s.mime.hasAttachment == *expected
 		}, ""
 	case "header":
 		var args []*string
