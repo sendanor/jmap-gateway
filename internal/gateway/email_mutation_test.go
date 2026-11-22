@@ -3,6 +3,8 @@ package gateway
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -235,6 +237,107 @@ func TestEmailDestroyFailureAndKeywordConfirmation(t *testing.T) {
 				if failure != "" || flagPresent(flags, imap.FlagDeleted) {
 					t.Fatalf("tagged EXPUNGE rejection left a deletion mark: %v %q", flags, failure)
 				}
+			}
+		})
+	}
+}
+
+func TestDeletedMessageBlobsRemainAvailable(t *testing.T) {
+	for _, test := range []struct {
+		name, fault string
+		diskCopy    bool
+	}{
+		{"saved across restart", "", true},
+		{"full temporary quota", "", false},
+		{"rejected expunge", "expunge-denied", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			cert, ca := testTLS(t)
+			address, user := serveTestIMAP(t, cfg.IMAP, cert, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}},
+				func(session imapserver.Session) imapserver.Session {
+					return &expungeFaultSession{Session: session, fault: test.fault}
+				})
+			cfg.IMAP.Address, cfg.IMAP.CAFile = address, ca
+			const raw = "Subject: Fixture\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBody fixture\r\n"
+			original, err := user.Append("INBOX", strings.NewReader(raw), &imap.AppendOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := emailID(mailboxID(cfg.AccountID, "INBOX"), original.UIDValidity, original.UID)
+			blob := "b-" + id[2:]
+			g, err := New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = g.Close() }()
+			earlier, err := g.uploads.put([]byte("previous upload"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !test.diskCopy {
+				g.uploads.quota = int64(len(raw))
+			}
+			result := gatewayCalls(t, g, cfg.Token,
+				[3]any{"Email/set", object{"accountId": cfg.AccountID, "destroy": []string{id}}, "destroy"},
+				[3]any{"Email/get", object{"accountId": cfg.AccountID, "ids": []string{id}}, "get"},
+				[3]any{"Email/parse", object{"accountId": cfg.AccountID, "blobIds": []string{blob}, "properties": []string{"subject"}}, "parse"})
+			if test.fault != "" {
+				failure := result[0].Args["notDestroyed"].(map[string]any)[id].(map[string]any)
+				if failure["type"] != "forbidden" {
+					t.Fatalf("IMAP refusal produced: %v", result[0].Args)
+				}
+				if _, err := g.uploads.readRemoved(blob); !os.IsNotExist(err) {
+					t.Fatalf("rejected deletion left a retained copy: %v", err)
+				}
+				return
+			}
+			if !reflect.DeepEqual(result[0].Args["destroyed"], []any{id}) || !reflect.DeepEqual(result[1].Args["notFound"], []any{id}) ||
+				result[2].Name != "Email/parse" || result[2].Args["parsed"].(map[string]any)[blob].(map[string]any)["subject"] != "Fixture" {
+				t.Fatalf("deleted source blob unavailable in the API batch: %v", result)
+			}
+			download := func(blobID string) (int, string) {
+				response := gatewayRequest(g, "GET", "/download/"+cfg.AccountID+"/"+blobID+"/fixture.txt", cfg.Token, nil)
+				return response.Code, response.Body.String()
+			}
+			if !test.diskCopy {
+				if status, body := download(earlier); status != 200 || body != "previous upload" {
+					t.Fatalf("deletion displaced a prior upload: %d", status)
+				}
+				if status, _ := download(blob); status != 404 {
+					t.Fatalf("full temporary quota gave status %d", status)
+				}
+				return
+			}
+			if err := g.Close(); err != nil {
+				t.Fatal(err)
+			}
+			g, err = New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The cache alone serves confirmed deletions, including while IMAP is unavailable.
+			online := g.config.IMAP.Address
+			closed := listenTCP(t)
+			g.config.IMAP.Address = closed.Addr().String()
+			_ = closed.Close()
+			if status, body := download(blob); status != 200 || body != raw {
+				t.Fatalf("whole-message download after restart: %d %q", status, body)
+			}
+			if status, body := download(partBlobID(id, "1")); status != 200 || body != "Body fixture\r\n" {
+				t.Fatalf("MIME part download after restart: %d %q", status, body)
+			}
+			g.config.IMAP.Address = online
+			expired := time.Now().Add(-2 * removedBlobLifetime)
+			file := filepath.Join(cfg.StateDir, uploadFilePrefix+blob)
+			if err := os.Chtimes(file, expired, expired); err != nil {
+				t.Fatal(err)
+			}
+			if status, _ := download(blob); status != 404 {
+				t.Fatalf("expired blob gave status %d", status)
+			}
+			if _, err := os.Stat(file); !os.IsNotExist(err) {
+				t.Fatalf("expired disk copy stayed on disk: %v", err)
 			}
 		})
 	}

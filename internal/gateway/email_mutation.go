@@ -222,9 +222,21 @@ func (op *operation) destroyEmail(id string) string {
 	if op.client == nil || !op.snapshot.mailbox(email.MailboxID).allowsRemoval() || !supportsUIDExpunge(op.client.Caps()) {
 		return "forbidden"
 	}
+	// Retain bytes only after IMAP confirms deletion. A failed deletion must
+	// never leave a local copy that could sidestep a later mailbox ACL change.
+	raw, readFailure := op.readRaw(email)
 	hidden, failure := expungeEmail(op.client, email)
 	if hidden {
 		op.snapshot.forgetEmail(id)
+	}
+	if failure == "" && readFailure == "" {
+		blobID := "b-" + id[2:]
+		if op.removedBlobs == nil {
+			op.removedBlobs = make(map[string][]byte)
+		}
+		op.removedBlobs[blobID] = raw
+		// Keep the request copy even if disk storage is full or unavailable.
+		_ = op.g.uploads.putBlob(blobID, raw, false)
 	}
 	return failure
 }

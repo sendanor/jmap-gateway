@@ -528,6 +528,7 @@ type operation struct {
 	calendars              map[string]object
 	calendarFailure        string
 	created                map[string]string
+	removedBlobs           map[string][]byte
 	rawBytes               int64
 	implicit               *invocationResult
 	parent                 *operation

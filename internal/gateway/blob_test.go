@@ -212,10 +212,10 @@ func TestBlobEvictionFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	failRemove := func(string) error { return diskError }
-	if err := evictUploads(entries, "", 0, maxUnreferencedBlobs, failRemove); !errors.Is(err, diskError) {
+	if err := evictUploads(entries, "", 0, maxUnreferencedBlobs, true, failRemove); !errors.Is(err, diskError) {
 		t.Fatalf("incorrect remove error: %v", err)
 	}
-	if err := evictUploads([]os.DirEntry{badUploadEntry{entries[0]}}, "", 0, maxUnreferencedBlobs, failRemove); !errors.Is(err, diskError) {
+	if err := evictUploads([]os.DirEntry{badUploadEntry{entries[0]}}, "", 0, maxUnreferencedBlobs, true, failRemove); !errors.Is(err, diskError) {
 		t.Fatalf("incorrect stat error: %v", err)
 	}
 	store.files.remove = failRemove
@@ -223,7 +223,30 @@ func TestBlobEvictionFailures(t *testing.T) {
 		t.Fatalf("store ignored removal failure: %v", err)
 	}
 	var removed int
-	if err := evictUploads(entries, "", 100, 0, func(string) error { removed++; return nil }); err != nil || removed != 1 {
+	if err := evictUploads(entries, "", 100, 0, true, func(string) error { removed++; return nil }); err != nil || removed != 1 {
 		t.Fatal("file count did not trigger eviction")
+	}
+}
+
+func TestRemovedBlobExpiryFreesQuota(t *testing.T) {
+	store := blobStore{dir: t.TempDir(), quota: 1, files: localAtomicFiles}
+	if err := store.putBlob("b-old", []byte("a"), false); err != nil {
+		t.Fatal(err)
+	}
+	expired := time.Now().Add(-2 * removedBlobLifetime)
+	if err := os.Chtimes(filepath.Join(store.dir, uploadFilePrefix+"b-old"), expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	remove := store.files.remove
+	store.files.remove = func(string) error { return diskError }
+	if err := store.putBlob("b-new", []byte("b"), false); !errors.Is(err, diskError) {
+		t.Fatalf("expiry cleanup ignored storage failure: %v", err)
+	}
+	store.files.remove = remove
+	if err := store.putBlob("b-new", []byte("b"), false); err != nil {
+		t.Fatalf("expired local copy blocked quota: %v", err)
+	}
+	if _, err := store.readRemoved("b-old"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old copy remained accessible: %v", err)
 	}
 }

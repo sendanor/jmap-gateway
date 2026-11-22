@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 
 const core = "urn:ietf:params:jmap:core";
 const mail = "urn:ietf:params:jmap:mail";
@@ -21,6 +21,8 @@ const destroySubmission = scenario === "destroy-submission";
 const writeDraftHeaders = scenario === "draft-headers";
 const forwardAttachment = scenario === "forward-attachment";
 const relatedAttachments = scenario === "related-attachments";
+const retainRemovedBlob = scenario === "retain-deleted-blob";
+const verifyRemovedBlob = scenario === "verify-deleted-blob";
 const explicitEnvelope = scenario === "explicit-envelope";
 const recoverDSN = scenario === "smtp-ambiguous-dsn";
 const requestDSN = scenario === "dsn-envelope" || recoverDSN;
@@ -32,9 +34,9 @@ const visibleRecipient = explicitEnvelope ? process.env.JMAP_HEADER_RECIPIENT : 
 assert.ok(recipient, "Set JMAP_RECIPIENT to a controlled address");
 assert.ok(emulator || (token && sessionUrl.protocol === "https:"),
   "Set JMAP_TOKEN and use an HTTPS session URL");
-assert.ok(["delivery", "post-submit-actions", "derived-envelope", "explicit-envelope", "dsn-envelope", "stored-email", "creation-ids", "draft-autosave", "query-ties", "get-contract", "destroy-submission", "draft-headers", "forward-attachment", "related-attachments",
+assert.ok(["delivery", "post-submit-actions", "derived-envelope", "explicit-envelope", "dsn-envelope", "stored-email", "creation-ids", "draft-autosave", "query-ties", "get-contract", "destroy-submission", "draft-headers", "forward-attachment", "related-attachments", "retain-deleted-blob", "verify-deleted-blob",
   "smtp-rejection", "smtp-unavailable", "imap-unavailable", "smtp-ambiguous", "smtp-ambiguous-dsn"].includes(scenario));
-assert.ok(!(fileAfterSend || multipleRecipients || requestDSN || sendStored || reuseCreationIDs || autosaveDraft || syncQueryTies || checkGetContract || destroySubmission || writeDraftHeaders || forwardAttachment || relatedAttachments) || !emulator, "This scenario requires the gateway");
+assert.ok(!(fileAfterSend || multipleRecipients || requestDSN || sendStored || reuseCreationIDs || autosaveDraft || syncQueryTies || checkGetContract || destroySubmission || writeDraftHeaders || forwardAttachment || relatedAttachments || retainRemovedBlob || verifyRemovedBlob) || !emulator, "This scenario requires the gateway");
 if (multipleRecipients) assert.ok(secondRecipient && secondRecipient !== recipient, "Set a second controlled recipient");
 if (explicitEnvelope) assert.ok(visibleRecipient && ![recipient, secondRecipient].includes(visibleRecipient), "Set a separate To header address");
 
@@ -75,6 +77,23 @@ function result(responses, id, method) {
 
 if (!emulator) {
   assert.equal((await request(api, { using, methodCalls: [] }, false)).status, 401);
+}
+if (retainRemovedBlob || verifyRemovedBlob) assert.ok(process.env.JMAP_REMOVED_BLOB_CHECKPOINT);
+async function removedBlobBytes(blobId) {
+  const download = session.downloadUrl.replace("{accountId}", accountId).replace("{blobId}", blobId)
+    .replace("{name}", "removed.eml").replace("{type}", "message%2Frfc822");
+  const response = await request(download);
+  assert.equal(response.status, 200);
+  return Buffer.from(await response.arrayBuffer());
+}
+if (verifyRemovedBlob) {
+  const saved = JSON.parse(await readFile(process.env.JMAP_REMOVED_BLOB_CHECKPOINT, "utf8"));
+  assert.equal(saved.accountId, accountId);
+  const response = await call([["Email/get", { accountId, ids: [saved.emailId], properties: ["id"] }, "verify-removed"]]);
+  assert.deepEqual(result(response, "verify-removed", "Email/get").notFound, [saved.emailId]);
+  assert.equal(createHash("sha256").update(await removedBlobBytes(saved.blobId)).digest("hex"), saved.sha256);
+  console.log("Verified exact deleted-message blob after gateway restart");
+  process.exit(0);
 }
 const discovered = await call([
   ...(checkGetContract
@@ -679,5 +698,22 @@ for (const seen of [true, null]) {
 if (emulator) {
   const captured = await call([find(inbox), read]);
   checkMessage(result(captured, "read", "Email/get").list.find(({ subject }) => subject === marker));
+}
+if (retainRemovedBlob) {
+  const blobId = message.blobId;
+  const original = await removedBlobBytes(blobId);
+  const deleted = await call([
+    ["Email/set", { accountId, destroy: [emailId] }, "delete-message"],
+    ["Email/get", { accountId, ids: [emailId], properties: ["id"] }, "removed-message"],
+    ["Email/parse", { accountId, blobIds: [blobId], properties: ["subject"] }, "parse-removed"],
+  ]);
+  assert.deepEqual(result(deleted, "delete-message", "Email/set").destroyed, [emailId]);
+  assert.deepEqual(result(deleted, "removed-message", "Email/get").notFound, [emailId]);
+  assert.equal(result(deleted, "parse-removed", "Email/parse").parsed[blobId].subject, marker);
+  assert.deepEqual(await removedBlobBytes(blobId), original);
+  await writeFile(process.env.JMAP_REMOVED_BLOB_CHECKPOINT, JSON.stringify({
+    accountId, emailId, blobId, sha256: createHash("sha256").update(original).digest("hex"),
+  }), { mode: 0o600 });
+  console.log("Verified deleted-message blob in the same batch and through HTTPS");
 }
 console.log(`Accepted ${marker}`);

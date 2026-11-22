@@ -49,34 +49,9 @@ func locateBlob(id string) (blobLocation, bool) {
 
 func (op *operation) readBlob(location blobLocation) ([]byte, string) {
 	id := location.root
-	var data []byte
-	if id[0] == 'u' {
-		bytes, err := op.g.uploads.read(id)
-		switch {
-		case errors.Is(err, os.ErrNotExist):
-			return nil, "notFound"
-		case err != nil:
-			return nil, "serverUnavailable"
-		}
-		budget := op.requestOperation()
-		budget.rawBytes += int64(len(bytes))
-		if budget.rawBytes > 12*maxRaw {
-			return nil, "requestTooLarge"
-		}
-		data = bytes
-	} else {
-		if failure := op.loadMail(); failure != "" {
-			return nil, failure
-		}
-		email := op.snapshot.emails["e-"+id[2:]]
-		if email == nil {
-			return nil, "notFound"
-		}
-		raw, failure := op.readRaw(email)
-		if failure != "" {
-			return nil, failure
-		}
-		data = raw
+	data, failure := op.readBlobRoot(id)
+	if failure != "" {
+		return nil, failure
 	}
 	for _, part := range location.parts {
 		message, failure := parseMIME(data, id)
@@ -88,6 +63,40 @@ func (op *operation) readBlob(location blobLocation) ([]byte, string) {
 			data = message.parts[part].Value
 		}
 		id = partBlobID(id, part)
+	}
+	return data, ""
+}
+
+func (op *operation) readBlobRoot(id string) ([]byte, string) {
+	data, inMemory := op.removedBlobs[id]
+	var err error
+	if !inMemory {
+		if id[0] == 'u' {
+			data, err = op.g.uploads.read(id)
+		} else {
+			data, err = op.g.uploads.readRemoved(id)
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if id[0] == 'u' {
+			return nil, "notFound"
+		}
+		if failure := op.loadMail(); failure != "" {
+			return nil, failure
+		}
+		email := op.snapshot.emails["e-"+id[2:]]
+		if email == nil {
+			return nil, "notFound"
+		}
+		return op.readRaw(email)
+	}
+	if err != nil {
+		return nil, "serverUnavailable"
+	}
+	budget := op.requestOperation()
+	budget.rawBytes += int64(len(data))
+	if budget.rawBytes > 12*maxRaw {
+		return nil, "requestTooLarge"
 	}
 	return data, ""
 }
