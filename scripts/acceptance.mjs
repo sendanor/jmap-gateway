@@ -219,10 +219,36 @@ if (relatedAttachments) {
 
   const { blobId } = stored.find((message) => message.id === relatedMail.id).attachments[0];
   const download = session.downloadUrl.replace("{accountId}", accountId).replace("{blobId}", blobId)
-    .replace("{name}", "inline.png").replace("{type}", "image%2Fpng");
+    .replace("{name}", "inline-%C3%A4.png").replace("{type}", "image%2Fpng");
   const response = await request(download);
   assert.equal(response.status, 200);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), Buffer.from(image, "base64"));
+  assert.equal(response.headers.get("content-type"), "image/png");
+  assert.match(response.headers.get("content-disposition"), /filename\*=utf-8''inline-%C3%A4.png/i);
+
+  async function assertHTTPProblem(response, status) {
+    const received = await response;
+    assert.equal(received.status, status);
+    assert.equal(received.headers.get("content-type"), "application/problem+json");
+    assert.equal(received.headers.get("cache-control"), "no-store");
+    const details = await received.json();
+    assert.equal(details.type, "about:blank");
+    assert.equal(details.status, status);
+    assert.ok(details.title && details.detail);
+    return details;
+  }
+  const denied = await request(download, null, false);
+  assert.match(denied.headers.get("www-authenticate"), /^Bearer /);
+  await assertHTTPProblem(denied, 401);
+  const absent = await assertHTTPProblem(request(download.replace(blobId, "u-" + "z".repeat(43))), 404);
+  const unknownAccount = download.replace(`/download/${accountId}/`, "/download/unknown-fixture-account/");
+  assert.deepEqual(await assertHTTPProblem(request(unknownAccount), 404), absent);
+  await assertHTTPProblem(request(download.replace("inline-%C3%A4.png", "bad%0D%0A.png")), 400);
+  await assertHTTPProblem(fetch(session.uploadUrl.replace("{accountId}", accountId), {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "invalid" },
+    body: "fixture", redirect: "error", signal: AbortSignal.timeout(90000),
+  }), 415);
+  console.log("Verified Blob HTTP problem details, isolated 404s and exact UTF-8 filename");
   console.log("Verified multipart/related root selection, download flags and exact resource bytes");
 }
 if (syncQueryTies) {

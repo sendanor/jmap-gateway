@@ -110,7 +110,7 @@ func (g *Gateway) serveUpload(w http.ResponseWriter, r *http.Request) {
 		kind = "application/octet-stream"
 	}
 	if mediaType, _, err := mime.ParseMediaType(kind); err != nil || !strings.Contains(mediaType, "/") {
-		http.Error(w, "Invalid content type", http.StatusUnsupportedMediaType)
+		httpProblem(w, http.StatusUnsupportedMediaType, "Invalid content type")
 		return
 	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUploadBytes))
@@ -119,16 +119,16 @@ func (g *Gateway) serveUpload(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &size) {
 			problem(w, http.StatusRequestEntityTooLarge, "limit", "maxSizeUpload")
 		} else {
-			http.Error(w, "Invalid request body", http.StatusBadRequest)
+			httpProblem(w, http.StatusBadRequest, "Invalid request body")
 		}
 		return
 	}
 	id, err := g.uploads.put(data)
 	switch {
 	case errors.Is(err, errBlobQuota):
-		http.Error(w, "Upload quota exceeded", http.StatusInsufficientStorage)
+		httpProblem(w, http.StatusInsufficientStorage, "Upload quota exceeded")
 	case err != nil:
-		http.Error(w, "Upload unavailable", http.StatusServiceUnavailable)
+		httpProblem(w, http.StatusServiceUnavailable, "Upload unavailable")
 	default:
 		writeJSON(w, http.StatusCreated, object{
 			"accountId": g.config.AccountID, "blobId": id, "type": kind, "size": len(data),

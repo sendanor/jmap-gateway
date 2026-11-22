@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/emersion/go-imap/v2/imapclient"
 )
@@ -167,14 +169,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.TLS == nil {
-		http.Error(w, "HTTPS required", http.StatusBadRequest)
+		httpProblem(w, http.StatusBadRequest, "HTTPS required")
 		return
 	}
 	scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " ")
 	candidate := sha256.Sum256([]byte(token))
 	if !ok || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(candidate[:], g.auth[:]) != 1 {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="JMAP"`)
-		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		httpProblem(w, http.StatusUnauthorized, "Unauthorized")
 		return
 	}
 	switch {
@@ -192,12 +194,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if account := g.account(parts[2]); account != nil {
 				account.serveDownload(w, r)
 			} else {
-				http.NotFound(w, r)
+				httpProblem(w, http.StatusNotFound, "Resource not found")
 			}
 		}
 	case strings.HasPrefix(r.URL.EscapedPath(), "/upload/"):
 		if account := g.account(strings.TrimPrefix(r.URL.EscapedPath(), "/upload/")); account == nil {
-			http.NotFound(w, r)
+			httpProblem(w, http.StatusNotFound, "Resource not found")
 		} else if allowMethod(w, r, http.MethodPost) {
 			account.serveUpload(w, r)
 		}
@@ -206,7 +208,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.serveEvents(w, r)
 		}
 	default:
-		http.NotFound(w, r)
+		httpProblem(w, http.StatusNotFound, "Resource not found")
 	}
 }
 
@@ -215,7 +217,7 @@ func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 		return true
 	}
 	w.Header().Set("Allow", method)
-	http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	httpProblem(w, http.StatusMethodNotAllowed, "Method not allowed")
 	return false
 }
 
@@ -226,12 +228,22 @@ func writeJSON(w http.ResponseWriter, status int, data any) {
 }
 
 func problem(w http.ResponseWriter, status int, kind string, limit ...string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
 	details := object{"type": "urn:ietf:params:jmap:error:" + kind, "status": status}
 	if len(limit) != 0 {
 		details["limit"] = limit[0]
 	}
+	writeProblemDetails(w, status, details)
+}
+
+func httpProblem(w http.ResponseWriter, status int, detail string) {
+	writeProblemDetails(w, status, object{
+		"type": "about:blank", "title": http.StatusText(status), "status": status, "detail": detail,
+	})
+}
+
+func writeProblemDetails(w http.ResponseWriter, status int, details object) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(details)
 }
 
@@ -501,7 +513,7 @@ func (g *Gateway) start(w http.ResponseWriter, r *http.Request) (*operation, fun
 	case <-ctx.Done():
 		cancel()
 		<-g.admitted
-		http.Error(w, "Request timed out", http.StatusServiceUnavailable)
+		httpProblem(w, http.StatusServiceUnavailable, "Request timed out")
 		return nil, nil, false
 	}
 }
@@ -550,12 +562,17 @@ func (op *operation) readRaw(email *emailMeta) ([]byte, string) {
 func (g *Gateway) serveDownload(w http.ResponseWriter, r *http.Request) {
 	path := strings.Split(r.URL.EscapedPath(), "/")
 	if len(path) != 5 || path[2] != g.config.AccountID || !jmapID.MatchString(path[3]) || len(path[3]) < 45 {
-		http.NotFound(w, r)
+		httpProblem(w, http.StatusNotFound, "Resource not found")
 		return
 	}
 	location, valid := locateBlob(path[3])
 	if !valid {
-		http.NotFound(w, r)
+		httpProblem(w, http.StatusNotFound, "Resource not found")
+		return
+	}
+	name, err := url.PathUnescape(path[4])
+	if err != nil || !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		httpProblem(w, http.StatusBadRequest, "Invalid download filename")
 		return
 	}
 	op, end, ok := g.start(w, r)
@@ -566,22 +583,21 @@ func (g *Gateway) serveDownload(w http.ResponseWriter, r *http.Request) {
 	raw, failure := op.readBlob(location)
 	switch failure {
 	case "notFound":
-		http.NotFound(w, r)
+		httpProblem(w, http.StatusNotFound, "Resource not found")
 	case "":
-		writeDownload(w, r, path[4], raw)
+		writeDownload(w, r, name, raw)
 	default:
-		http.Error(w, "Blob unavailable", http.StatusServiceUnavailable)
+		httpProblem(w, http.StatusServiceUnavailable, "Blob unavailable")
 	}
 }
 
-func writeDownload(w http.ResponseWriter, r *http.Request, escapedName string, data []byte) {
+func writeDownload(w http.ResponseWriter, r *http.Request, name string, data []byte) {
 	kind := "application/octet-stream"
 	if requested := r.URL.Query().Get("type"); requested != "" {
 		if mediaType, params, err := mime.ParseMediaType(requested); err == nil && strings.Contains(mediaType, "/") {
 			kind = mime.FormatMediaType(mediaType, params)
 		}
 	}
-	name, _ := url.PathUnescape(escapedName)
 	w.Header().Set("Content-Type", kind)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
 	_, _ = w.Write(data)

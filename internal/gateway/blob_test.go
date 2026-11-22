@@ -83,14 +83,25 @@ func TestUploadDownloadRoundTrip(t *testing.T) {
 			t.Fatalf("download HTTP %d, headers %v, bytes %x", response.Code, response.Header(), response.Body.Bytes())
 		}
 	}
-	if result := gatewayRequest(handler, http.MethodGet, target, "foreign", nil); result.Code != http.StatusUnauthorized {
-		t.Fatal("download accepted wrong credentials")
+	denied := gatewayRequest(handler, http.MethodGet, target, "foreign", nil)
+	checkHTTPProblem(t, denied, http.StatusUnauthorized)
+	if !strings.HasPrefix(denied.Header().Get("WWW-Authenticate"), "Bearer ") {
+		t.Fatal("missing bearer authentication challenge")
 	}
-	if result := gatewayRequest(handler, http.MethodGet, strings.Replace(target, config.AccountID, "other", 1), config.Token, nil); result.Code != http.StatusNotFound {
-		t.Fatal("blob leaked across an account boundary")
+	disallowed := gatewayRequest(handler, http.MethodPost, target, config.Token, nil)
+	checkHTTPProblem(t, disallowed, http.StatusMethodNotAllowed)
+	if disallowed.Header().Get("Allow") != http.MethodGet {
+		t.Fatal("missing allowed download method")
 	}
-	if response := gatewayRequest(handler, http.MethodGet, "/download/"+config.AccountID+"/u-"+strings.Repeat("z", 43)+"/file", config.Token, nil); response.Code != http.StatusNotFound {
-		t.Fatal("missing upload did not return HTTP 404")
+	wrongAccount := gatewayRequest(handler, http.MethodGet, strings.Replace(target, config.AccountID, "other", 1), config.Token, nil)
+	missing := gatewayRequest(handler, http.MethodGet, "/download/"+config.AccountID+"/u-"+strings.Repeat("z", 43)+"/file", config.Token, nil)
+	checkHTTPProblem(t, wrongAccount, http.StatusNotFound)
+	checkHTTPProblem(t, missing, http.StatusNotFound)
+	if wrongAccount.Body.String() != missing.Body.String() {
+		t.Fatal("problem details distinguished missing accounts from missing blobs")
+	}
+	for _, suffix := range []string{"%FF", "%0D%0A"} {
+		checkHTTPProblem(t, gatewayRequest(handler, http.MethodGet, target+suffix, config.Token, nil), http.StatusBadRequest)
 	}
 	if err := os.Remove(filepath.Join(handler.uploads.dir, uploadFilePrefix+blobID)); err != nil {
 		t.Fatal(err)
@@ -98,8 +109,17 @@ func TestUploadDownloadRoundTrip(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(handler.uploads.dir, uploadFilePrefix+blobID), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if response := gatewayRequest(handler, http.MethodGet, target, config.Token, nil); response.Code != http.StatusServiceUnavailable {
-		t.Fatal("failed blob read did not return HTTP 503")
+	checkHTTPProblem(t, gatewayRequest(handler, http.MethodGet, target, config.Token, nil), http.StatusServiceUnavailable)
+}
+
+func checkHTTPProblem(t *testing.T, response *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	var details object
+	if response.Code != status || response.Header().Get("Content-Type") != "application/problem+json" ||
+		response.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(response.Body.Bytes(), &details) != nil ||
+		details["type"] != "about:blank" || details["status"] != float64(status) ||
+		details["title"] != http.StatusText(status) || details["detail"] == "" || details["detail"] == nil {
+		t.Fatalf("HTTP %d, want problem %d: %v %s", response.Code, status, response.Header(), response.Body)
 	}
 }
 
@@ -110,15 +130,9 @@ func TestUploadFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer handler.Close()
-	if response := uploadRequest(handler, "", "image/jpeg", strings.NewReader("bytes")); response.Code != http.StatusUnauthorized {
-		t.Fatal("upload accepted unauthenticated request")
-	}
-	if response := uploadRequest(handler, config.Token, "invalid", strings.NewReader("bytes")); response.Code != http.StatusUnsupportedMediaType {
-		t.Fatal("upload accepted invalid media type")
-	}
-	if response := uploadRequest(handler, config.Token, "image/jpeg", failingReader{}); response.Code != http.StatusBadRequest {
-		t.Fatal("upload accepted interrupted body")
-	}
+	checkHTTPProblem(t, uploadRequest(handler, "", "image/jpeg", strings.NewReader("bytes")), http.StatusUnauthorized)
+	checkHTTPProblem(t, uploadRequest(handler, config.Token, "invalid", strings.NewReader("bytes")), http.StatusUnsupportedMediaType)
+	checkHTTPProblem(t, uploadRequest(handler, config.Token, "image/jpeg", failingReader{}), http.StatusBadRequest)
 	tooLarge := strings.NewReader(strings.Repeat("x", maxUploadBytes+1))
 	checkProblem(t, uploadRequest(handler, config.Token, "", tooLarge), 413, "limit", "maxSizeUpload")
 	for range maxConcurrent {
@@ -129,9 +143,7 @@ func TestUploadFailures(t *testing.T) {
 		<-handler.admitted
 	}
 	handler.uploads.quota = 1
-	if response := uploadRequest(handler, config.Token, "image/jpeg", strings.NewReader("bytes")); response.Code != http.StatusInsufficientStorage {
-		t.Fatal("upload accepted input above account quota")
-	}
+	checkHTTPProblem(t, uploadRequest(handler, config.Token, "image/jpeg", strings.NewReader("bytes")), http.StatusInsufficientStorage)
 	handler.uploads.quota = unreferencedBlobQuota
 	handler.uploads.dir = filepath.Join(config.StateDir, "absent")
 	if response := uploadRequest(handler, config.Token, "image/jpeg", strings.NewReader("bytes")); response.Code != http.StatusServiceUnavailable {

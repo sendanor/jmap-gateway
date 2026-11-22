@@ -169,8 +169,10 @@ func TestDownloadAndGetFailures(t *testing.T) {
 				}
 			}
 			result := gatewayRequest(g, http.MethodGet, "/download/"+c.AccountID+"/"+blob+"/sample", c.Token, nil)
-			if result.Code != test.downloadStatus {
-				t.Fatalf("HTTP %d, want %d", result.Code, test.downloadStatus)
+			if test.fault == "busy" {
+				checkProblem(t, result, test.downloadStatus, "limit", "maxConcurrentRequests")
+			} else {
+				checkHTTPProblem(t, result, test.downloadStatus)
 			}
 			if test.getResponse != "" {
 				call := gatewayCalls(t, g, c.Token, [3]any{"Email/get", object{"accountId": c.AccountID, "ids": []string{id}}, "get"})[0]
