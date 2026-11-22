@@ -120,6 +120,12 @@ func (op *operation) snippet(email *emailMeta, terms snippetTerms) (subject, pre
 				}
 			}
 		}
+		search.collectAttachedText(search.mime, func(text string) {
+			if preview == "" {
+				preview = highlightSnippet(text, terms.body, true)
+			}
+		})
+		return subject, preview, false
 	}
 	return subject, "", false
 }

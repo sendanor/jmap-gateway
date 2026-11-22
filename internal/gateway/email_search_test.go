@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/base64"
 	"reflect"
 	"strings"
 	"testing"
@@ -158,6 +159,106 @@ func TestEmailQuerySearchFailuresAndTerms(t *testing.T) {
 			}
 			if _, failure := op.query(rawArgs(t, object{"filter": object{test.property: "fixture"}})); failure != test.want {
 				t.Fatalf("search returned %q, want %q", failure, test.want)
+			}
+		})
+	}
+}
+
+func TestEmailQuerySearchesAttachedMessages(t *testing.T) {
+	config := testConfig(t)
+	cert, ca := testTLS(t)
+	address, user := serveTestIMAP(t, config.IMAP, cert, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapUIDPlus: {}}, nil)
+	config.IMAP.Address, config.IMAP.CAFile = address, ca
+	rawGlobal := "Subject: =?UTF-8?Q?V=C3=A4litetty_otsake?=\r\nFrom: Lähettäjä <inner@example.test>\r\n" +
+		"Content-Type: text/html; charset=utf-8\r\n\r\n<p>Deep <b>résumé</b> phrase</p><script>unsearchablejs()</script>\r\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(rawGlobal))
+	raw := strings.Join([]string{
+		"From: sender@example.test", "Subject: Wrapper subject", "Content-Type: multipart/mixed; boundary=outer",
+		"", "--outer", "Content-Type: text/plain", "", "A covering note.",
+		"--outer", "Content-Type: multipart/digest; boundary=digest", "", "--digest", "",
+		"Subject: Digest entry", "Content-Type: multipart/mixed; boundary=inner", "",
+		"--inner", "Content-Type: text/plain", "", "Middle text.",
+		"--inner", "Content-Type: message/global", "Content-Transfer-Encoding: base64", "", encoded,
+		"--inner--", "--digest--",
+		"--outer", "Content-Type: message/rfc822", "", "Broken label without a colon",
+		"--outer", "Content-Type: message/rfc822", "Content-Transfer-Encoding: base64", "", "unsearchableencoding!",
+		"--outer--", "",
+	}, "\r\n")
+	message, err := user.Append("INBOX", strings.NewReader(raw), &imap.AppendOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := emailID(mailboxID(config.AccountID, "INBOX"), message.UIDValidity, message.UID)
+	g, err := New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	call := func(method string, args object) object {
+		t.Helper()
+		args["accountId"] = config.AccountID
+		response := gatewayCalls(t, g, config.Token, [3]any{method, args, "search"})[0]
+		if response.Name != method {
+			t.Fatalf("%s returned %v", method, response)
+		}
+		return response.Args
+	}
+
+	for _, test := range []struct {
+		filter  object
+		matches bool
+	}{
+		{object{"body": `"deep résumé phrase" "välitetty otsake" "middle text"`}, true},
+		{object{"text": `"wrapper subject" inner@example.test résumé`}, true},
+		{object{"body": "unsearchablejs"}, false},
+		{object{"body": "unsearchableencoding"}, false},
+		{object{"subject": "välitetty otsake"}, false},
+		{object{"header": []string{"From", "inner@example.test"}}, false},
+	} {
+		ids := call("Email/query", object{"filter": test.filter})["ids"].([]any)
+		want := []any{}
+		if test.matches {
+			want = []any{id}
+		}
+		if !reflect.DeepEqual(ids, want) {
+			t.Fatalf("filter %v returned %v, want %v", test.filter, ids, want)
+		}
+	}
+	snippets := call("SearchSnippet/get", object{"emailIds": []string{id}, "filter": object{"body": `"résumé phrase"`}})
+	snippet := snippets["list"].([]any)[0].(map[string]any)
+	if snippet["subject"] != nil || snippet["preview"] != "Deep <mark>résumé phrase</mark>" {
+		t.Fatalf("unexpected nested match snippet: %v", snippet)
+	}
+	email := call("Email/get", object{"ids": []string{id}, "properties": []string{"subject", "keywords", "attachments"}})["list"].([]any)[0].(map[string]any)
+	if email["subject"] != "Wrapper subject" || len(email["keywords"].(map[string]any)) != 0 ||
+		email["attachments"].([]any)[0].(map[string]any)["type"] != "message/rfc822" {
+		t.Fatalf("search changed the outer message or IMAP flags: %v", email)
+	}
+}
+
+func TestAttachedMessageSearchUsesOneMIMEBudget(t *testing.T) {
+	const leaf = "Subject: leaf\r\n\r\nmatch text\r\n"
+	wrapper := "Subject: attached\r\nContent-Type: message/rfc822\r\n\r\n"
+	many := "Content-Type: multipart/mixed; boundary=parts\r\n\r\n" +
+		strings.Repeat("--parts\r\nContent-Type: message/rfc822\r\n\r\n"+leaf+"\r\n", maxMIMEParts/2+1) +
+		"--parts--\r\n"
+	for _, example := range []struct {
+		name, raw string
+	}{
+		{"depth", strings.Repeat(wrapper, maxMIMEDepth+1) + leaf},
+		{"parts", many},
+		{"decoded bytes", strings.Repeat(wrapper, 9) + leaf + strings.Repeat("searchable body line\r\n", maxRaw/25)},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			search := emailSearch{}
+			var failure string
+			search.mime, failure = parseMIMEWithBudget([]byte(example.raw), "e-fixture", 0, &search.budget)
+			if failure != "" {
+				t.Fatalf("outer message failed: %s", failure)
+			}
+			_ = search.bodyText()
+			if search.failure != "requestTooLarge" {
+				t.Fatalf("search exceeded the shared MIME budget: %q", search.failure)
 			}
 		})
 	}

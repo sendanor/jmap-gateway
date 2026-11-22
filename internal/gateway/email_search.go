@@ -18,6 +18,8 @@ import (
 	"golang.org/x/net/html/atom"
 )
 
+var searchableMessageHeaders = []string{"From", "To", "Cc", "Bcc", "Subject"}
+
 type emailSearch struct {
 	op        *operation
 	needsMIME bool
@@ -25,6 +27,7 @@ type emailSearch struct {
 	failure   string
 	header    textproto.Header
 	mime      *mimeMessage
+	budget    mimeBudget
 	headers   map[string][]string
 	body      []string
 }
@@ -84,7 +87,7 @@ func (s *emailSearch) load(email *emailMeta) bool {
 		raw, failure := s.op.readRaw(email)
 		s.failure = failure
 		if failure == "" {
-			s.mime, s.failure = parseMIME(raw, email.ID)
+			s.mime, s.failure = parseMIMEWithBudget(raw, email.ID, 0, &s.budget)
 			if s.failure == "" {
 				s.header = s.mime.rawHeader.Header
 			}
@@ -139,7 +142,7 @@ func (s *emailSearch) fields(property string) []string {
 		return s.bodyText()
 	case "text":
 		var fields []string
-		for _, name := range []string{"From", "To", "Cc", "Bcc", "Subject"} {
+		for _, name := range searchableMessageHeaders {
 			fields = append(fields, s.headerText(name)...)
 		}
 		return append(fields, s.bodyText()...)
@@ -153,16 +156,54 @@ func (s *emailSearch) bodyText() []string {
 		return s.body
 	}
 	s.body = []string{}
-	for _, part := range s.mime.parts {
-		mediaType := part.Data["type"].(string)
-		if !strings.HasPrefix(mediaType, "text/") {
-			continue
-		}
-		for _, value := range searchableBodyPart(part) {
-			s.body = append(s.body, normalizeSearch(value))
+	add := func(value string) {
+		s.body = append(s.body, normalizeSearch(value))
+	}
+	collectTextParts(s.mime, add)
+	s.collectAttachedText(s.mime, add)
+	return s.body
+}
+
+func collectTextParts(m *mimeMessage, add func(string)) {
+	for _, id := range sortedKeys(m.parts) {
+		part := m.parts[id]
+		if strings.HasPrefix(part.Data["type"].(string), "text/") {
+			for _, value := range searchableBodyPart(part) {
+				add(value)
+			}
 		}
 	}
-	return s.body
+}
+
+// Attached messages remain opaque in Email/get and Email/parse. Search
+// expands only complete embedded messages and shares one MIME budget with
+// the outer message across every level of the tree.
+func (s *emailSearch) collectAttachedText(m *mimeMessage, add func(string)) {
+	for _, id := range sortedKeys(m.parts) {
+		part := m.parts[id]
+		kind := part.Data["type"]
+		if part.Problem || (kind != "message/rfc822" && kind != "message/global" && kind != "message/news") {
+			continue
+		}
+		inner, failure := parseMIMEWithBudget(part.Octets, part.Data["blobId"].(string), part.depth+1, &s.budget)
+		if failure != "" {
+			if s.budget.exhausted {
+				s.failure = "requestTooLarge"
+				return
+			}
+			continue
+		}
+		for _, name := range searchableMessageHeaders {
+			for _, value := range inner.rawHeader.Values(name) {
+				add(decodeSearchHeader(value))
+			}
+		}
+		collectTextParts(inner, add)
+		s.collectAttachedText(inner, add)
+		if s.failure != "" {
+			return
+		}
+	}
 }
 
 func searchableBodyPart(part *bodyPart) []string {

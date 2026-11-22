@@ -67,6 +67,7 @@ type bodyPart struct {
 	Value   []byte
 	Octets  []byte
 	Problem bool
+	depth   int
 }
 
 type mimeMessage struct {
@@ -75,9 +76,12 @@ type mimeMessage struct {
 	structure                     *bodyPart
 	plain, html, attachments      []*bodyPart
 	parts                         map[string]*bodyPart
-	count                         int
-	decodedBytes                  int
 	headerUTF8, invalidHeaderUTF8 bool
+}
+
+type mimeBudget struct {
+	parts, decodedBytes int
+	exhausted           bool
 }
 
 const (
@@ -87,6 +91,10 @@ const (
 )
 
 func parseMIME(raw []byte, email string) (*mimeMessage, string) {
+	return parseMIMEWithBudget(raw, email, 0, &mimeBudget{})
+}
+
+func parseMIMEWithBudget(raw []byte, email string, depth int, budget *mimeBudget) (*mimeMessage, string) {
 	parsed, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return nil, "serverFail"
@@ -100,7 +108,7 @@ func parseMIME(raw []byte, email string) (*mimeMessage, string) {
 	limited.N = int64(len(raw))
 	header := message.Header{Header: rawHeader}
 	result := &mimeMessage{header: parsed.Header, rawHeader: header, parts: make(map[string]*bodyPart)}
-	part, ok := result.walk(header, reader, "1", email, "text/plain", 0, false)
+	part, ok := result.walk(header, reader, "1", email, "text/plain", depth, false, budget)
 	if !ok {
 		return nil, "serverFail"
 	}
@@ -119,9 +127,10 @@ func partBlobID(container, part string) string {
 	}
 }
 
-func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fallbackType string, depth int, attached bool) (*bodyPart, bool) {
-	m.count++
-	if depth > maxMIMEDepth || m.count > maxMIMEParts {
+func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fallbackType string, depth int, attached bool, budget *mimeBudget) (*bodyPart, bool) {
+	budget.parts++
+	if depth > maxMIMEDepth || budget.parts > maxMIMEParts {
+		budget.exhausted = true
 		return nil, false
 	}
 	mediaType, params, typeErr := header.ContentType()
@@ -151,7 +160,7 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 	headers, utf8Header, invalidUTF8 := scanPartHeaders(header.Fields())
 	m.headerUTF8 = m.headerUTF8 || utf8Header
 	m.invalidHeaderUTF8 = m.invalidHeaderUTF8 || invalidUTF8
-	part := &bodyPart{Data: object{
+	part := &bodyPart{depth: depth, Data: object{
 		"partId": id, "blobId": partBlobID(email, id), "type": mediaType,
 		"charset": nullable(charsetName), "name": nullable(name),
 		"headers":     headers,
@@ -174,7 +183,7 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 			if child == nil {
 				return nil, false
 			}
-			p, ok := m.walk(message.Header{Header: child.Header}, child, id+"_"+strconv.Itoa(index), email, childType, depth+1, attached)
+			p, ok := m.walk(message.Header{Header: child.Header}, child, id+"_"+strconv.Itoa(index), email, childType, depth+1, attached, budget)
 			if !ok {
 				return nil, false
 			}
@@ -188,11 +197,12 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 	var transport message.Header
 	transport.Set("Content-Transfer-Encoding", header.Get("Content-Transfer-Encoding"))
 	entity, encodingErr := message.New(transport, body)
-	octets, truncated, err := take(entity.Body, int64(4*maxRaw-m.decodedBytes))
+	octets, truncated, err := take(entity.Body, int64(4*maxRaw-budget.decodedBytes))
 	if truncated {
+		budget.exhausted = true
 		return nil, false
 	}
-	m.decodedBytes += len(octets)
+	budget.decodedBytes += len(octets)
 	part.Problem = encodingErr != nil || err != nil
 	part.Value, part.Octets = octets, octets
 	part.Data["size"] = len(octets)
@@ -201,11 +211,12 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 		if charsetErr != nil {
 			part.Problem = true
 		} else {
-			value, truncated, err := take(decoded, int64(4*maxRaw-m.decodedBytes))
+			value, truncated, err := take(decoded, int64(4*maxRaw-budget.decodedBytes))
 			if truncated {
+				budget.exhausted = true
 				return nil, false
 			}
-			m.decodedBytes += len(value)
+			budget.decodedBytes += len(value)
 			part.Value = value
 			part.Problem = part.Problem || err != nil
 		}

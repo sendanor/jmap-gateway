@@ -264,7 +264,9 @@ if (writeDraftHeaders) {
 const embeddedFormat = process.env.JMAP_EMBEDDED_FORMAT ?? "7bit";
 const embeddedType = embeddedFormat === "global" ? "message/global" : "message/rfc822";
 const embeddedSubject = (embeddedFormat === "global" ? "Välitetty " : "Forwarded ") + marker;
-let embeddedSource;
+const embeddedPhrase = embeddedFormat === "7bit" ? "original archived text" : "alkuperäinen teksti";
+const forwardSearch = { inMailbox: draftFolder, body: `"${embeddedSubject}" "${embeddedPhrase}"` };
+let embeddedSource, forwardSearchStart;
 if (forwardAttachment) {
   assert.ok(["7bit", "8bit", "global"].includes(embeddedFormat));
   embeddedSource = [
@@ -287,6 +289,10 @@ if (forwardAttachment) {
   }, "import-original"]]);
   const original = result(imported, "import-original", "Email/import").created.original;
   draft.attachments = [{ blobId: original.blobId, type: embeddedType, name: "forwarded.eml" }];
+  const search = await call([["Email/query", { accountId, filter: forwardSearch }, "before-forward"]]);
+  const before = result(search, "before-forward", "Email/query");
+  assert.deepEqual(before.ids, []);
+  forwardSearchStart = before.queryState;
 }
 const find = (inMailbox) => ["Email/query", {
   accountId, filter: { inMailbox }, sort: [{ property: "receivedAt", isAscending: false }], limit: 20,
@@ -485,6 +491,25 @@ if (forwardAttachment) {
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new TextEncoder().encode(embeddedSource));
   const parsed = await call([["Email/parse", { accountId, blobIds: [part.blobId], properties: ["subject"] }, "parse-inner"]]);
   assert.equal(result(parsed, "parse-inner", "Email/parse").parsed[part.blobId].subject, embeddedSubject);
+  const searched = await call([
+    ["Email/query", { accountId, filter: forwardSearch }, "body"],
+    ["Email/query", { accountId, filter: { inMailbox: draftFolder, text: `"${embeddedSubject}"` } }, "text"],
+    ["Email/query", { accountId, filter: { inMailbox: draftFolder, subject: `"${embeddedSubject}"` } }, "subject"],
+    ["Email/queryChanges", { accountId, filter: forwardSearch, sinceQueryState: forwardSearchStart }, "delta"],
+    ["SearchSnippet/get", { accountId, emailIds: [emailId], filter: { body: `"${embeddedPhrase}"` } }, "snippet"],
+    ["Email/get", { accountId, ids: [emailId], properties: ["keywords"] }, "flags"],
+  ]);
+  const query = result(searched, "body", "Email/query");
+  const delta = result(searched, "delta", "Email/queryChanges");
+  assert.deepEqual(query.ids, [emailId]);
+  assert.deepEqual(result(searched, "text", "Email/query").ids, [emailId]);
+  assert.deepEqual(result(searched, "subject", "Email/query").ids, []);
+  assert.deepEqual(delta.added, [{ id: emailId, index: 0 }]);
+  assert.deepEqual(delta.removed, []);
+  assert.equal(delta.newQueryState, query.queryState);
+  assert.match(result(searched, "snippet", "SearchSnippet/get").list[0].preview, /<mark>[^<]+<\/mark>/);
+  assert.deepEqual(result(searched, "flags", "Email/get").list[0].keywords, message.keywords);
+  console.log("Verified attached-message search, query delta and snippet without modifying IMAP flags");
   console.log("Verified byte-identical forwarding of a stored IMAP message and parsing of the attached blob");
 }
 if (destroySubmission) {
