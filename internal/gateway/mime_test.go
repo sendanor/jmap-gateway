@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestDraftValidation(t *testing.T) {
@@ -270,5 +271,35 @@ func TestMIMEAlternativeBodyProjection(t *testing.T) {
 	if failure != "" || !reflect.DeepEqual(ids(fallback.textBody), []string{"1_2"}) || !reflect.DeepEqual(ids(fallback.htmlBody), []string{"1_2"}) ||
 		fallback.messageRecord(getArgs{})["preview"] != "Visible fallback" {
 		t.Fatalf("incorrect HTML-only fallback: %s %v", failure, fallback)
+	}
+}
+
+func TestTruncateBodyValuePreservesHTMLTagBoundaries(t *testing.T) {
+	const anchor = `ä<a title="1 > 0">Ω</a>`
+	for _, test := range []struct {
+		name, mediaType, value string
+		limit                  int
+		want                   string
+		truncated              bool
+	}{
+		{"unlimited", "text/html", anchor, 0, anchor, false},
+		{"exact size", "text/html", anchor, len(anchor), anchor, false},
+		{"plain octets", "text/plain", "A😀B", 4, "A", true},
+		{"quoted angle bracket", "text/html", anchor, len(`ä<a title="1 >`), "ä", true},
+		{"after start tag", "text/html", anchor, len(`ä<a title="1 > 0">`), `ä<a title="1 > 0">`, true},
+		{"within closing tag", "text/html", anchor, len(`ä<a title="1 > 0">Ω</a`), `ä<a title="1 > 0">Ω`, true},
+		{"HTML text octets", "text/html", "<b>A😀B</b>", 6, "<b>A", true},
+		{"cut before first tag", "text/html", "<strong>Hello</strong>", 2, "", true},
+		{"comment", "text/html", "One<!-- <tag> -->Two", 11, "One", true},
+		{"raw text", "text/html", "<script>a < b</script>", len("<script>a <"), "<script>a <", true},
+		{"malformed tail", "text/html", `before<a title="unterminated`, 12, "before", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, truncated := truncateBodyValue(test.value, test.mediaType, test.limit)
+			if got != test.want || truncated != test.truncated || !utf8.ValidString(got) ||
+				test.limit > 0 && len(got) > test.limit {
+				t.Fatalf("got %q and truncated=%v, expected %q and %v", got, truncated, test.want, test.truncated)
+			}
+		})
 	}
 }

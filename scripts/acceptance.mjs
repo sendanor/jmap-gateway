@@ -129,14 +129,16 @@ const body = `This message verifies ${marker}.`;
 if (relatedAttachments) {
   const subject = `Related ${marker}`;
   const image = "iVBORw0KGgo=";
+  const htmlPrefix = "<p>Selected body ä ";
+  const htmlLimit = Buffer.byteLength(htmlPrefix + '<img src="cid:');
   const related = [
     'Content-Type: multipart/related; boundary=related; type="text/html"; start="<root@fixture.test>"', "",
     "--related", "Content-Type: image/png", "Content-ID: <image@fixture.test>",
     "Content-Transfer-Encoding: base64", "", image,
     "--related", "Content-Type: text/plain", "Content-Disposition: inline", "", "Auxiliary resource",
-    "--related", "Content-Type: text/html", "Content-ID: <root@fixture.test>",
-    "Content-Disposition: attachment; filename=root.html", "",
-    '<p>Selected body <img src="cid:image@fixture.test" alt="image"></p>', "--related--",
+    "--related", "Content-Type: text/html; charset=utf-8", "Content-ID: <root@fixture.test>",
+    "Content-Disposition: attachment; filename=root.html", "Content-Transfer-Encoding: quoted-printable", "",
+    '<p>Selected body =C3=A4 <img src=3D"cid:image@fixture.test" alt=3D"image"></p>', "--related--",
   ];
   const mixed = ["Content-Type: multipart/mixed; boundary=mixed", "", "--mixed", ...related,
     "--mixed", "Content-Type: application/octet-stream", "Content-Disposition: attachment; filename=report.bin",
@@ -201,6 +203,20 @@ if (relatedAttachments) {
     assert.ok(!Object.hasOwn(record.bodyValues, record.attachments[0].partId));
   }
   console.log("Verified alternative body preference, fallback and common parts in Email/get and Email/parse");
+  const limited = { ...projection, maxBodyValueBytes: htmlLimit };
+  const shortened = await call([
+    ["Email/get", { ...limited, ids: [relatedMail.id] }, "limited-get"],
+    ["Email/parse", { ...limited, blobIds: [relatedBlob] }, "limited-parse"],
+  ]);
+  for (const record of [result(shortened, "limited-get", "Email/get").list[0],
+    result(shortened, "limited-parse", "Email/parse").parsed[relatedBlob]]) {
+    const [root] = record.htmlBody;
+    const value = record.bodyValues[root.partId];
+    assert.deepEqual(value, { value: htmlPrefix, isTruncated: true, isEncodingProblem: false });
+    assert.ok(Buffer.byteLength(value.value) <= htmlLimit);
+  }
+  console.log("Verified HTML tag-aware octet truncation of MIME-decoded UTF-8");
+
   const { blobId } = stored.find((message) => message.id === relatedMail.id).attachments[0];
   const download = session.downloadUrl.replace("{accountId}", accountId).replace("{blobId}", blobId)
     .replace("{name}", "inline.png").replace("{type}", "image%2Fpng");

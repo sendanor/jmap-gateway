@@ -12,6 +12,7 @@ import (
 	"github.com/emersion/go-message"
 	"github.com/emersion/go-message/charset"
 	"github.com/emersion/go-message/textproto"
+	"golang.org/x/net/html"
 )
 
 type object = map[string]any
@@ -332,6 +333,25 @@ func truncateUTF8(text string, limit int) (string, bool) {
 	return text[:limit], true
 }
 
+// The tokenizer reads the original HTML so a partial tag is recognized even
+// when it contains a quoted angle bracket. Raw offsets preserve the prefix.
+func truncateBodyValue(value, mediaType string, limit int) (string, bool) {
+	prefix, truncated := truncateUTF8(value, limit)
+	if !truncated || mediaType != "text/html" {
+		return prefix, truncated
+	}
+	tokens := html.NewTokenizer(strings.NewReader(value))
+	for end := 0; end < len(prefix); {
+		start := end
+		kind := tokens.Next()
+		end += len(tokens.Raw())
+		if kind == html.ErrorToken || (end > len(prefix) && kind != html.TextToken) {
+			return value[:start], true
+		}
+	}
+	return prefix, true
+}
+
 func (m *mimeMessage) emailRecord(email *emailMeta, a getArgs) object {
 	record := m.messageRecord(a)
 	for key, value := range email.fields() {
@@ -366,11 +386,13 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 	}
 	values := make(object)
 	addValue := func(part *bodyPart) {
-		if !strings.HasPrefix(part.Data["type"].(string), "text/") {
+		mediaType := part.Data["type"].(string)
+		id := part.Data["partId"].(string)
+		if !strings.HasPrefix(mediaType, "text/") || values[id] != nil {
 			return
 		}
-		val, truncated := truncateUTF8(textValue(part.Value), a.MaxBodyValueBytes)
-		values[part.Data["partId"].(string)] = object{
+		val, truncated := truncateBodyValue(textValue(part.Value), mediaType, a.MaxBodyValueBytes)
+		values[id] = object{
 			"value": val, "isTruncated": truncated, "isEncodingProblem": part.Problem || !utf8.Valid(part.Value),
 		}
 	}
