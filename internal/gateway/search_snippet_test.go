@@ -24,8 +24,10 @@ func TestSearchSnippetGet(t *testing.T) {
 		}
 		return emailID(mailboxID(config.AccountID, "INBOX"), data.UIDValidity, data.UID)
 	}
-	first := appendMessage("Subject: =?UTF-8?Q?=C4=B0:_Release?=   & <note> blocked\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
-		"<head><title>hidden</title></head><p>Release &amp; notes &lt;safe&gt;</p><script>hidden</script>")
+	first := appendMessage("Subject: =?UTF-8?Q?=C4=B0:_Release?=   & <note> blocked\r\nContent-Type: multipart/mixed; boundary=snippet\r\n\r\n" +
+		"--snippet\r\nContent-Type: image/png\r\nContent-Disposition: inline\r\n\r\nRelease in image bytes\r\n" +
+		"--snippet\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+		"<head><title>hidden</title></head><p>Release &amp; notes &lt;safe&gt;</p><script>hidden</script>\r\n--snippet--\r\n")
 	second := appendMessage("Subject: Other =?x-unknown?Q?opaque?=\r\n\r\nDifferent\r\n")
 	tooLarge := appendMessage("Subject: Release\r\n\r\n" + strings.Repeat("Long message\r\n", maxRaw/14+1))
 	g, err := New(config)

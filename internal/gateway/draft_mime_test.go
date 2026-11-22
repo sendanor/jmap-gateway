@@ -68,8 +68,8 @@ func TestDraftUploadsAndSubmissionOverTLS(t *testing.T) {
 		raw = strings.ReplaceAll(raw, "\r\n..", "\r\n.")
 		m, failure := parseMIME([]byte(raw), message["id"].(string))
 		if failure != "" || len(m.attachments) != 1 || !bytes.Equal(m.attachments[0].Octets, data) ||
-			len(m.html) != 1 || string(m.html[0].Value) != "<p>Hei</p>" || len(m.plain) != 1 ||
-			!strings.Contains(textValue(m.plain[0].Value), "Hei\n.rauha") ||
+			len(m.htmlBody) != 1 || string(m.htmlBody[0].Value) != "<p>Hei</p>" || len(m.textBody) != 1 ||
+			!strings.Contains(textValue(m.textBody[0].Value), "Hei\n.rauha") ||
 			!strings.Contains(raw, "X-Part:one\r\nX-Part: two\r\n three\r\n") {
 			t.Fatalf("SMTP MIME contents don't match the draft: %v", failure)
 		}

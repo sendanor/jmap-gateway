@@ -69,18 +69,20 @@ type bodyPart struct {
 	Problem bool
 
 	depth        int
+	inlineBody   bool
+	resource     bool
 	children     []*bodyPart
 	relatedStart string
 }
 
 type mimeMessage struct {
-	header                        mail.Header
-	rawHeader                     message.Header
-	structure                     *bodyPart
-	plain, html, attachments      []*bodyPart
-	parts                         map[string]*bodyPart
-	headerUTF8, invalidHeaderUTF8 bool
-	hasAttachment                 bool
+	header                          mail.Header
+	rawHeader                       message.Header
+	structure                       *bodyPart
+	textBody, htmlBody, attachments []*bodyPart
+	parts                           map[string]*bodyPart
+	headerUTF8, invalidHeaderUTF8   bool
+	hasAttachment                   bool
 }
 
 type mimeBudget struct {
@@ -117,7 +119,7 @@ func parseMIMEWithBudget(raw []byte, email string, depth int, budget *mimeBudget
 		return nil, "serverFail"
 	}
 	result.structure = part
-	result.classifyParts(part, false, false, false)
+	result.projectParts()
 	return result, ""
 }
 
@@ -231,7 +233,48 @@ func (m *mimeMessage) walk(header message.Header, body io.Reader, id, email, fal
 	return part, true
 }
 
-func (m *mimeMessage) classifyParts(part *bodyPart, attached, resource, relatedRoot bool) {
+type bodyProjection struct {
+	text, html bodyChoice
+}
+
+type bodyChoice struct {
+	parts     []*bodyPart
+	preferred bool
+}
+
+func (choice *bodyChoice) add(candidate bodyChoice, alternative bool) {
+	if alternative {
+		// Prefer the requested text type. Within the same preference, MIME
+		// alternatives are ordered from least to most faithful.
+		if len(candidate.parts) > 0 && (candidate.preferred || !choice.preferred) {
+			*choice = candidate
+		}
+		return
+	}
+	choice.parts = append(choice.parts, candidate.parts...)
+	choice.preferred = choice.preferred || candidate.preferred
+}
+
+func (m *mimeMessage) projectParts() {
+	leaves := make([]*bodyPart, 0, len(m.parts))
+	display := classifyParts(m.structure, false, false, false, &leaves)
+	m.textBody, m.htmlBody = display.text.parts, display.html.parts
+	used := make(map[*bodyPart]int)
+	for _, parts := range [][]*bodyPart{m.textBody, m.htmlBody} {
+		for _, part := range parts {
+			used[part]++
+		}
+	}
+	for _, part := range leaves {
+		views := used[part]
+		if views == 0 || (views == 1 && inlineMediaType(part.Data["type"].(string))) {
+			m.attachments = append(m.attachments, part)
+			m.hasAttachment = m.hasAttachment || part.Data["disposition"] != "inline" && !part.resource && !part.inlineBody
+		}
+	}
+}
+
+func classifyParts(part *bodyPart, attached, resource, relatedRoot bool, leaves *[]*bodyPart) bodyProjection {
 	mediaType := part.Data["type"].(string)
 	disposition := part.Data["disposition"]
 	resource = resource && disposition != "attachment"
@@ -249,21 +292,30 @@ func (m *mimeMessage) classifyParts(part *bodyPart, attached, resource, relatedR
 				}
 			}
 		}
+		var body bodyProjection
 		for i, child := range part.children {
 			dependent := root >= 0 && i != root
-			m.classifyParts(child, attached || dependent, resource || dependent, i == root)
+			childBody := classifyParts(child, attached || dependent, resource || dependent, i == root, leaves)
+			body.text.add(childBody.text, mediaType == "multipart/alternative")
+			body.html.add(childBody.html, mediaType == "multipart/alternative")
 		}
-		return
+		return body
 	}
-	switch {
-	case !attached && mediaType == "text/plain":
-		m.plain = append(m.plain, part)
-	case !attached && mediaType == "text/html":
-		m.html = append(m.html, part)
-	default:
-		m.attachments = append(m.attachments, part)
-		m.hasAttachment = m.hasAttachment || disposition != "inline" && !resource
+	*leaves = append(*leaves, part)
+	part.resource = resource
+	part.inlineBody = !attached && (mediaType == "text/plain" || mediaType == "text/html" ||
+		disposition == "inline" && inlineMediaType(mediaType))
+	if !part.inlineBody {
+		return bodyProjection{}
 	}
+	return bodyProjection{
+		text: bodyChoice{parts: []*bodyPart{part}, preferred: mediaType == "text/plain"},
+		html: bodyChoice{parts: []*bodyPart{part}, preferred: mediaType == "text/html"},
+	}
+}
+
+func inlineMediaType(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "image/") || strings.HasPrefix(mediaType, "audio/") || strings.HasPrefix(mediaType, "video/")
 }
 
 func textValue(value []byte) string {
@@ -297,8 +349,13 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 		a.BodyProperties = defaultBodyProperties
 	}
 	var preview string
-	if len(m.plain) > 0 {
-		preview, _ = truncateUTF8(strings.Join(strings.Fields(textValue(m.plain[0].Value)), " "), 256)
+	for _, part := range m.textBody {
+		if !strings.HasPrefix(part.Data["type"].(string), "text/") {
+			continue
+		}
+		value := searchableBodyPart(part)[0]
+		preview, _ = truncateUTF8(strings.Join(strings.Fields(value), " "), 256)
+		break
 	}
 	partList := func(parts []*bodyPart) []object {
 		out := make([]object, 0, len(parts))
@@ -309,6 +366,9 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 	}
 	values := make(object)
 	addValue := func(part *bodyPart) {
+		if !strings.HasPrefix(part.Data["type"].(string), "text/") {
+			return
+		}
 		val, truncated := truncateUTF8(textValue(part.Value), a.MaxBodyValueBytes)
 		values[part.Data["partId"].(string)] = object{
 			"value": val, "isTruncated": truncated, "isEncodingProblem": part.Problem || !utf8.Valid(part.Value),
@@ -317,18 +377,16 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 	if contains(a.Properties, "bodyValues") {
 		if a.FetchAllBodyValues {
 			for _, part := range m.parts {
-				if strings.HasPrefix(part.Data["type"].(string), "text/") {
-					addValue(part)
-				}
+				addValue(part)
 			}
 		} else {
 			if a.FetchTextBodyValues {
-				for _, part := range m.plain {
+				for _, part := range m.textBody {
 					addValue(part)
 				}
 			}
 			if a.FetchHTMLBodyValues {
-				for _, part := range m.html {
+				for _, part := range m.htmlBody {
 					addValue(part)
 				}
 			}
@@ -337,7 +395,7 @@ func (m *mimeMessage) messageRecord(a getArgs) object {
 	headers := rawHeaders(m.rawHeader.Fields())
 	record := object{
 		"preview": preview, "hasAttachment": m.hasAttachment,
-		"textBody": partList(m.plain), "htmlBody": partList(m.html), "attachments": partList(m.attachments),
+		"textBody": partList(m.textBody), "htmlBody": partList(m.htmlBody), "attachments": partList(m.attachments),
 		"bodyStructure": partObject(m.structure.Data, a), "bodyValues": values, "headers": headers,
 	}
 	renderHeaderProjections(record, headers, namedEmailHeaders)

@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -82,8 +83,8 @@ func TestMIMEStructureAndAttachments(t *testing.T) {
 	if failure != "" {
 		t.Fatal(failure)
 	}
-	if len(parsed.plain) != 1 || len(parsed.html) != 1 || len(parsed.attachments) != 2 {
-		t.Fatalf("unexpected MIME parts: text=%d, HTML=%d, attachments=%d", len(parsed.plain), len(parsed.html), len(parsed.attachments))
+	if len(parsed.textBody) != 2 || len(parsed.htmlBody) != 2 || len(parsed.attachments) != 2 {
+		t.Fatalf("unexpected MIME parts: text=%d, HTML=%d, attachments=%d", len(parsed.textBody), len(parsed.htmlBody), len(parsed.attachments))
 	}
 	if got := parsed.attachments[0]; string(got.Value) != "PFDData" || got.Data["name"] != "example.pdf" {
 		t.Fatalf("wrong attachment: %v", got.Data)
@@ -102,7 +103,7 @@ func TestMIMEStructureAndAttachments(t *testing.T) {
 	fields.FetchAllBodyValues = false
 	fields.FetchHTMLBodyValues = true
 	values = parsed.emailRecord(&meta, fields)["bodyValues"].(object)
-	if len(values) != 1 || values["1_2"].(object)["value"] != "<p>HTML</p>" {
+	if len(values) != 2 || values["1_1"].(object)["value"] != "plain" || values["1_2"].(object)["value"] != "<p>HTML</p>" {
 		t.Fatalf("unexpected HTML body: %v", values)
 	}
 }
@@ -134,10 +135,10 @@ func TestMimeEncodedOctetsAndRawHeaders(t *testing.T) {
 	raw := []byte("sUBJect: Original\r\nX-Order: one\r\nX-Fold: a\r\n\t b\r\nX-Order: two\r\n" +
 		"Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=E9")
 	message, failure := parseMIME(raw, id)
-	if failure != "" || len(message.plain) != 1 {
+	if failure != "" || len(message.textBody) != 1 {
 		t.Fatalf("MIME parse failed: %q", failure)
 	}
-	part := message.plain[0]
+	part := message.textBody[0]
 	if string(part.Octets) != "\xe9" || string(part.Value) != "é" || part.Data["size"] != 1 ||
 		part.Data["charset"] != "iso-8859-1" || part.Problem {
 		t.Fatalf("transfer bytes %x, display bytes %x, attributes %v", part.Octets, part.Value, part.Data)
@@ -167,7 +168,7 @@ func TestCharsetDecodeFailuresAndLimit(t *testing.T) {
 	id := emailID("fixture", 1, 1)
 	failed := "Subject: Unknown charset\r\nContent-Type: text/plain; charset=not-a-valid-encoding\r\n\r\nvalue"
 	m, failure := parseMIME([]byte(failed), id)
-	if failure != "" || !m.plain[0].Problem || string(m.plain[0].Octets) != "value" {
+	if failure != "" || !m.textBody[0].Problem || string(m.textBody[0].Octets) != "value" {
 		t.Fatalf("unknown charset did not preserve source bytes: %q", failure)
 	}
 	massive := "Subject: Too large\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\n" +
@@ -179,7 +180,7 @@ func TestCharsetDecodeFailuresAndLimit(t *testing.T) {
 
 func TestMIMERelatedRootAndDownloadableAttachments(t *testing.T) {
 	first := "Content-Type: text/plain\r\nContent-ID: <help@example.test>\r\n\r\nA related resource"
-	root := "Content-Type: text/html\r\nContent-Disposition: attachment; filename=root.html\r\n" +
+	root := "Content-Type: text/html\r\nContent-Disposition: attachment; filename=root.htmlBody\r\n" +
 		"Content-ID: <root@example.test>\r\n\r\n<p>Root HTML</p>"
 	image := "Content-Type: image/png\r\nContent-ID: <image@example.test>\r\n\r\nImage resource"
 	file := "Content-Type: application/octet-stream\r\nContent-Disposition: attachment\r\n\r\nDownloadable file"
@@ -192,13 +193,13 @@ func TestMIMERelatedRootAndDownloadableAttachments(t *testing.T) {
 		plain, html, files int
 		downloadable       bool
 	}{
-		{"start", "related", `; start="<root@example.test>"`, []string{first, image, root}, 0, 1, 2, false},
-		{"default", "related", "", []string{first, image}, 1, 0, 1, false},
-		{"missing start", "related", `; start="<missing@example.test>"`, []string{first, image}, 1, 0, 1, false},
-		{"download", "related", "", []string{first, image, file}, 1, 0, 2, true},
-		{"download wrapper", "related", "", []string{first, wrapped}, 1, 0, 1, true},
-		{"inline in mixed", "mixed", "", []string{first, inline}, 1, 0, 1, false},
-		{"unmarked in mixed", "mixed", "", []string{first, image}, 1, 0, 1, true},
+		{"start", "related", `; start="<root@example.test>"`, []string{first, image, root}, 1, 1, 2, false},
+		{"default", "related", "", []string{first, image}, 1, 1, 1, false},
+		{"missing start", "related", `; start="<missing@example.test>"`, []string{first, image}, 1, 1, 1, false},
+		{"download", "related", "", []string{first, image, file}, 1, 1, 2, true},
+		{"download wrapper", "related", "", []string{first, wrapped}, 1, 1, 1, true},
+		{"inline in mixed", "mixed", "", []string{first, inline}, 2, 2, 0, false},
+		{"unmarked in mixed", "mixed", "", []string{first, image}, 1, 1, 1, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			raw := "MIME-Version: 1.0\r\nContent-Type: multipart/" + test.media + "; boundary=parts" + test.start + "\r\n\r\n" +
@@ -207,14 +208,67 @@ func TestMIMERelatedRootAndDownloadableAttachments(t *testing.T) {
 			if failure != "" {
 				t.Fatalf("MIME parse failed: %s", failure)
 			}
-			if len(model.plain) != test.plain || len(model.html) != test.html || len(model.attachments) != test.files ||
+			if len(model.textBody) != test.plain || len(model.htmlBody) != test.html || len(model.attachments) != test.files ||
 				model.messageRecord(getArgs{})["hasAttachment"] != test.downloadable {
 				t.Fatalf("unexpected MIME projection: %v", model.messageRecord(getArgs{}))
 			}
-			if test.name == "start" && (model.html[0].Data["partId"] != "1_3" || model.attachments[0].Data["partId"] != "1_1" ||
+			if test.name == "start" && (model.htmlBody[0].Data["partId"] != "1_3" || model.attachments[0].Data["partId"] != "1_1" ||
 				model.attachments[1].Data["partId"] != "1_2" || string(model.attachments[1].Octets) != "Image resource") {
 				t.Fatal("presentation changed MIME order, IDs or file bytes")
 			}
 		})
+	}
+}
+
+func TestMIMEAlternativeBodyProjection(t *testing.T) {
+	part := func(kind, content string) string {
+		return "Content-Type: " + kind + "\r\n\r\n" + content
+	}
+	multipart := func(kind, boundary string, parts ...string) string {
+		return part("multipart/"+kind+"; boundary="+boundary, "--"+boundary+"\r\n"+
+			strings.Join(parts, "\r\n--"+boundary+"\r\n")+"\r\n--"+boundary+"--")
+	}
+	inline := "Content-Type: image/png\r\nContent-Disposition: inline\r\n\r\ninline image"
+	raw := multipart("mixed", "outer", inline, part("text/plain", "Header"),
+		multipart("alternative", "alt",
+			part("text/plain", "Older plain"),
+			multipart("mixed", "plain", part("text/plain", "Preferred plain"), inline, part("text/plain", "Plain tail")),
+			multipart("related", "rich", part("text/html", "<p>Preferred HTML</p>"), part("image/png", "inline related"))),
+		part("text/plain", "Footer"))
+	mime, failure := parseMIME([]byte(raw+"\r\n"), "e-fixture")
+	if failure != "" {
+		t.Fatalf("parse MIME: %s", failure)
+	}
+	ids := func(parts []*bodyPart) []string {
+		out := make([]string, 0, len(parts))
+		for _, part := range parts {
+			out = append(out, part.Data["partId"].(string))
+		}
+		return out
+	}
+	if got := ids(mime.textBody); !reflect.DeepEqual(got, []string{"1_1", "1_2", "1_3_2_1", "1_3_2_2", "1_3_2_3", "1_4"}) {
+		t.Fatalf("plain presentation: %v", got)
+	}
+	if got := ids(mime.htmlBody); !reflect.DeepEqual(got, []string{"1_1", "1_2", "1_3_3_1", "1_4"}) {
+		t.Fatalf("HTML presentation: %v", got)
+	}
+	if got := ids(mime.attachments); !reflect.DeepEqual(got, []string{"1_3_1", "1_3_2_2", "1_3_3_2"}) {
+		t.Fatalf("attachments: %v", got)
+	}
+	record := mime.messageRecord(getArgs{Properties: []string{"bodyValues"}, FetchTextBodyValues: true})
+	values := record["bodyValues"].(object)
+	if record["hasAttachment"] != false || record["preview"] != "Header" || len(values) != 4 ||
+		values["1_3_2_1"].(object)["value"] != "Preferred plain" {
+		t.Fatalf("incorrect text projection: %v", record)
+	}
+	all := mime.messageRecord(getArgs{Properties: []string{"bodyValues"}, FetchAllBodyValues: true})["bodyValues"].(object)
+	if len(all) != 6 || all["1_3_1"].(object)["value"] != "Older plain" {
+		t.Fatalf("unselected alternative unavailable: %v", all)
+	}
+	onlyHTML := multipart("alternative", "richonly", part("text/html", "<b>Old</b>"), part("text/html", "<p>Visible <b>fallback</b></p>"))
+	fallback, failure := parseMIME([]byte(onlyHTML+"\r\n"), "e-fixture")
+	if failure != "" || !reflect.DeepEqual(ids(fallback.textBody), []string{"1_2"}) || !reflect.DeepEqual(ids(fallback.htmlBody), []string{"1_2"}) ||
+		fallback.messageRecord(getArgs{})["preview"] != "Visible fallback" {
+		t.Fatalf("incorrect HTML-only fallback: %s %v", failure, fallback)
 	}
 }

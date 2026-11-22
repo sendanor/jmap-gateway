@@ -135,7 +135,7 @@ func TestDraftMIMERoundTrip(t *testing.T) {
 	if body["value"] != "h" || body["isTruncated"] != true || body["isEncodingProblem"] != false {
 		t.Fatalf("unexpected truncated body: %v", body)
 	}
-	if value := textValue(message.plain[0].Value); value != "héllo\n.second\n" {
+	if value := textValue(message.textBody[0].Value); value != "héllo\n.second\n" {
 		t.Fatalf("unexpected decoded MIME body: %q", value)
 	}
 }

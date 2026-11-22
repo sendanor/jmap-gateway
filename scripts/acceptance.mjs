@@ -151,28 +151,37 @@ if (relatedAttachments) {
     assert.equal(response.status, 201);
     return (await response.json()).blobId;
   }
-  const [relatedBlob, mixedBlob] = await Promise.all([upload(related), upload(mixed)]);
+  const alternative = [
+    "Content-Type: multipart/mixed; boundary=wrap", "", "--wrap", "Content-Type: text/plain", "", "Common header",
+    "--wrap", "Content-Type: multipart/alternative; boundary=alternative", "",
+    "--alternative", "Content-Type: text/plain", "", "Old plain",
+    "--alternative", "Content-Type: text/plain", "", "Preferred plain",
+    "--alternative", ...related, "--alternative--",
+    "--wrap", "Content-Type: text/plain", "", "Common footer", "--wrap--",
+  ];
+  const [relatedBlob, mixedBlob, alternativeBlob] = await Promise.all([upload(related), upload(mixed), upload(alternative)]);
   const imported = await call([["Email/import", { accountId, emails: {
     related: { blobId: relatedBlob, mailboxIds: { [inbox]: true } },
     mixed: { blobId: mixedBlob, mailboxIds: { [inbox]: true } },
+    alternative: { blobId: alternativeBlob, mailboxIds: { [inbox]: true } },
   } }, "related-import"]]);
-  const { related: relatedMail, mixed: mixedMail } = result(imported, "related-import", "Email/import").created;
+  const { related: relatedMail, mixed: mixedMail, alternative: alternativeMail } = result(imported, "related-import", "Email/import").created;
   const properties = ["textBody", "htmlBody", "attachments", "hasAttachment", "bodyValues"];
-  const projection = { accountId, properties, fetchHTMLBodyValues: true };
+  const projection = { accountId, properties, fetchHTMLBodyValues: true, fetchTextBodyValues: true };
   const observed = await call([
-    ["Email/get", { ...projection, ids: [relatedMail.id, mixedMail.id] }, "related-get"],
-    ["Email/parse", { ...projection, blobIds: [relatedBlob, mixedBlob] }, "related-parse"],
+    ["Email/get", { ...projection, ids: [relatedMail.id, mixedMail.id, alternativeMail.id] }, "related-get"],
+    ["Email/parse", { ...projection, blobIds: [relatedBlob, mixedBlob, alternativeBlob] }, "related-parse"],
     ["Email/query", { accountId, filter: { subject, hasAttachment: false } }, "related-inline"],
     ["Email/query", { accountId, filter: { subject, hasAttachment: true } }, "related-download"],
   ]);
-  assert.deepEqual(result(observed, "related-inline", "Email/query").ids, [relatedMail.id]);
+  assert.deepEqual(result(observed, "related-inline", "Email/query").ids.sort(), [relatedMail.id, alternativeMail.id].sort());
   assert.deepEqual(result(observed, "related-download", "Email/query").ids, [mixedMail.id]);
   const stored = result(observed, "related-get", "Email/get").list;
   const parsed = result(observed, "related-parse", "Email/parse").parsed;
   for (const [id, blob, files, hasAttachment] of [[relatedMail.id, relatedBlob, 2, false], [mixedMail.id, mixedBlob, 3, true]]) {
     for (const record of [stored.find((message) => message.id === id), parsed[blob]]) {
       assert.equal(record.hasAttachment, hasAttachment);
-      assert.deepEqual(record.textBody, []);
+      assert.deepEqual(record.textBody, record.htmlBody);
       const [root] = record.htmlBody;
       assert.equal(record.htmlBody.length, 1);
       assert.equal(root.cid, "root@fixture.test");
@@ -181,6 +190,17 @@ if (relatedAttachments) {
       assert.equal(record.attachments[0].cid, "image@fixture.test");
     }
   }
+  for (const record of [stored.find((message) => message.id === alternativeMail.id), parsed[alternativeBlob]]) {
+    const values = (parts) => parts.map(({ partId }) => record.bodyValues[partId].value);
+    assert.deepEqual(values(record.textBody), ["Common header", "Preferred plain", "Common footer"]);
+    assert.equal(record.htmlBody.length, 3);
+    assert.match(values(record.htmlBody)[1], /Selected body/);
+    assert.equal(record.hasAttachment, false);
+    assert.equal(record.attachments.length, 3);
+    assert.equal(record.attachments[0].type, "text/plain");
+    assert.ok(!Object.hasOwn(record.bodyValues, record.attachments[0].partId));
+  }
+  console.log("Verified alternative body preference, fallback and common parts in Email/get and Email/parse");
   const { blobId } = stored.find((message) => message.id === relatedMail.id).attachments[0];
   const download = session.downloadUrl.replace("{accountId}", accountId).replace("{blobId}", blobId)
     .replace("{name}", "inline.png").replace("{type}", "image%2Fpng");

@@ -111,8 +111,11 @@ func (op *operation) snippet(email *emailMeta, terms snippetTerms) (subject, pre
 	}
 	subject = highlightSnippet(decodeSearchHeader(lastHeaderValue(search.header, "Subject")), terms.subject, false)
 	if search.needsMIME {
-		for _, parts := range [][]*bodyPart{search.mime.plain, search.mime.html} {
+		for _, parts := range [][]*bodyPart{search.mime.textBody, search.mime.htmlBody} {
 			for _, part := range parts {
+				if !strings.HasPrefix(part.Data["type"].(string), "text/") {
+					continue
+				}
 				for _, text := range searchableBodyPart(part) {
 					if result := highlightSnippet(text, terms.body, true); result != "" {
 						return subject, result, false

@@ -38,10 +38,10 @@ func TestDraftPartHeaderNormalizationAndConflicts(t *testing.T) {
 		t.Fatalf("invalid root or leaf Content-Type: %q", wire)
 	}
 	parsed, code := parseMIME(wire, "e-test")
-	if code != "" || len(parsed.plain) != 1 || string(parsed.plain[0].Value) != "fixture text" {
+	if code != "" || len(parsed.textBody) != 1 || string(parsed.textBody[0].Value) != "fixture text" {
 		t.Fatalf("header-specified MIME did not parse: %s", code)
 	}
-	headers := parsed.plain[0].Data["headers"].([]object)
+	headers := parsed.textBody[0].Data["headers"].([]object)
 	out := object{}
 	renderHeaderProjections(out, headers, []headerProjection{
 		{property: "description", name: "content-description", form: "asText"},
