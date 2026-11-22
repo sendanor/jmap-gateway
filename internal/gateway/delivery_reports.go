@@ -25,11 +25,13 @@ type submissionReport struct {
 	BlobID   string
 	Received time.Time
 	Outcomes map[string]reportOutcome
+	MDN      bool `json:",omitempty"`
 }
 
 type reportOutcome struct {
 	Delivered string
 	Reply     string
+	Displayed bool `json:",omitempty"`
 }
 
 func (entry submissionRecord) effectiveDSN() *dsnOptions {
@@ -51,16 +53,29 @@ func (op *operation) refreshDeliveryReports() {
 	}
 	op.deliveryReportsScanned = true
 	keys := make(map[string]string)
+	ids := make(map[string]string)
 	stored := make(map[string]bool)
 	for key, entry := range ledger.records {
-		if entry.Status == "accepted" && entry.ReportKey != "" {
-			keys[entry.ReportKey] = key
-			for _, report := range entry.DeliveryReports {
-				stored[report.BlobID] = true
+		if entry.MessageIDKey != "" {
+			// Any reuse, including a destroyed or uncertain submission, makes
+			// this Message-ID ambiguous within the account.
+			if _, exists := ids[entry.MessageIDKey]; exists || entry.Status != "accepted" {
+				ids[entry.MessageIDKey] = ""
+			} else {
+				ids[entry.MessageIDKey] = key
 			}
 		}
+		if entry.Status != "accepted" {
+			continue
+		}
+		if entry.ReportKey != "" {
+			keys[entry.ReportKey] = key
+		}
+		for _, report := range entry.DeliveryReports {
+			stored[report.BlobID] = true
+		}
 	}
-	if len(keys) == 0 || op.loadMail() != "" {
+	if len(keys)+len(ids) == 0 || op.loadMail() != "" {
 		return
 	}
 	var folder *box
@@ -97,8 +112,19 @@ func (op *operation) refreshDeliveryReports() {
 			continue
 		}
 		checked[email.ID] = true
-		envid, reported := parseDeliveryReport(data)
-		key := keys[envid]
+		kind, report := readReport(data)
+		var key string
+		var reported map[string]reportOutcome
+		switch kind {
+		case "delivery-status":
+			var envid string
+			envid, reported = parseDeliveryFields(report)
+			key = keys[envid]
+		case "disposition-notification":
+			var id string
+			id, reported = parseDispositionFields(report)
+			key = ids[id]
+		}
 		if key == "" {
 			continue
 		}
@@ -120,7 +146,7 @@ func (op *operation) refreshDeliveryReports() {
 			next = maps.Clone(ledger.records)
 		}
 		entry.DeliveryReports = append(slices.Clone(entry.DeliveryReports), submissionReport{
-			BlobID: "b-" + email.ID[2:], Received: email.Received, Outcomes: outcomes,
+			BlobID: "b-" + email.ID[2:], Received: email.Received, Outcomes: outcomes, MDN: kind == "disposition-notification",
 		})
 		slices.SortStableFunc(entry.DeliveryReports, func(a, b submissionReport) int {
 			return a.Received.Compare(b.Received)
@@ -136,13 +162,14 @@ func (op *operation) refreshDeliveryReports() {
 	}
 }
 
-func parseDeliveryReport(raw []byte) (string, map[string]reportOutcome) {
+func readReport(raw []byte) (string, []byte) {
 	message, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
 		return "", nil
 	}
 	kind, args, err := mime.ParseMediaType(message.Header.Get("Content-Type"))
-	if err != nil || kind != "multipart/report" || !strings.EqualFold(args["report-type"], "delivery-status") {
+	reportType := strings.ToLower(args["report-type"])
+	if err != nil || kind != "multipart/report" || (reportType != "delivery-status" && reportType != "disposition-notification") {
 		return "", nil
 	}
 	parts := multipart.NewReader(message.Body, args["boundary"])
@@ -152,19 +179,19 @@ func parseDeliveryReport(raw []byte) (string, map[string]reportOutcome) {
 			return "", nil
 		}
 		kind, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
-		if kind != "message/delivery-status" {
+		if kind != "message/"+reportType {
 			continue
 		}
 		body, err := io.ReadAll(part)
 		if err != nil {
 			return "", nil
 		}
-		return parseDeliveryFields(bytes.TrimRight(body, "\r\n"))
+		return reportType, bytes.TrimRight(body, "\r\n")
 	}
 }
 
 func parseDeliveryFields(body []byte) (string, map[string]reportOutcome) {
-	input := textproto.NewReader(bufio.NewReader(io.MultiReader(bytes.NewReader(body), strings.NewReader("\r\n\r\n"))))
+	input := reportFields(body)
 	first, err := input.ReadMIMEHeader()
 	envid := first.Get("Original-Envelope-Id")
 	if err != nil || envid == "" || first.Get("Reporting-MTA") == "" {
@@ -179,14 +206,9 @@ func parseDeliveryFields(body []byte) (string, map[string]reportOutcome) {
 		if err != nil {
 			return "", nil
 		}
-		address := fields.Get("Original-Recipient")
-		if address == "" {
-			address = fields.Get("Final-Recipient")
-		}
-		kind, address, ok := strings.Cut(address, ";")
-		key, valid := smtpAddressKey(strings.TrimSpace(address))
+		key := reportRecipientKey(fields)
 		status := fields.Get("Status")
-		if !ok || !valid || !strings.EqualFold(strings.TrimSpace(kind), "rfc822") || !dsnStatus.MatchString(status) {
+		if key == "" || !dsnStatus.MatchString(status) {
 			continue
 		}
 		var outcome reportOutcome
@@ -212,5 +234,56 @@ func parseDeliveryFields(body []byte) (string, map[string]reportOutcome) {
 			outcome.Reply = strings.ToValidUTF8(reply, "\uFFFD")
 		}
 		outcomes[key] = outcome
+	}
+}
+
+func reportFields(body []byte) *textproto.Reader {
+	return textproto.NewReader(bufio.NewReader(io.MultiReader(bytes.NewReader(body), strings.NewReader("\r\n\r\n"))))
+}
+
+func reportRecipientKey(fields textproto.MIMEHeader) string {
+	address := fields.Get("Original-Recipient")
+	if address == "" {
+		address = fields.Get("Final-Recipient")
+	}
+	kind, value, ok := strings.Cut(address, ";")
+	key, valid := smtpAddressKey(strings.TrimSpace(value))
+	if !ok || !valid || !strings.EqualFold(strings.TrimSpace(kind), "rfc822") {
+		return ""
+	}
+	return key
+}
+
+func reportMessageIDKey(value string) string {
+	value, enclosed := strings.CutPrefix(strings.TrimSpace(value), "<")
+	value, closed := strings.CutSuffix(value, ">")
+	if !enclosed || !closed || !validMessageID(value) {
+		return ""
+	}
+	return digest(value)
+}
+
+func parseDispositionFields(body []byte) (string, map[string]reportOutcome) {
+	fields, err := reportFields(body).ReadMIMEHeader()
+	if err != nil || len(fields["Final-Recipient"]) != 1 || len(fields["Original-Recipient"]) > 1 ||
+		len(fields["Original-Message-Id"]) != 1 || len(fields["Disposition"]) != 1 {
+		return "", nil
+	}
+	id := reportMessageIDKey(fields.Get("Original-Message-Id"))
+	recipient := reportRecipientKey(fields)
+	modes, disposition, ok := strings.Cut(strings.ToLower(fields.Get("Disposition")), ";")
+	action, sending, split := strings.Cut(modes, "/")
+	kind, _, _ := strings.Cut(disposition, "/")
+	if id == "" || recipient == "" || !ok || !split ||
+		(strings.TrimSpace(action) != "manual-action" && strings.TrimSpace(action) != "automatic-action") ||
+		(strings.TrimSpace(sending) != "mdn-sent-manually" && strings.TrimSpace(sending) != "mdn-sent-automatically") {
+		return "", nil
+	}
+	kind = strings.TrimSpace(kind)
+	switch kind {
+	case "displayed", "deleted", "dispatched", "processed":
+		return id, map[string]reportOutcome{recipient: {Displayed: kind == "displayed"}}
+	default:
+		return "", nil
 	}
 }

@@ -21,6 +21,7 @@ type submissionRecord struct {
 	Recipients      []string           `json:",omitempty"`
 	DSN             *dsnOptions        `json:",omitempty"`
 	AcceptedReplies map[string]string  `json:",omitempty"`
+	MessageIDKey    string             `json:",omitempty"`
 	ReportKey       string             `json:",omitempty"`
 	DeliveryReports []submissionReport `json:",omitempty"`
 	SendAt          time.Time

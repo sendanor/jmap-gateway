@@ -88,6 +88,7 @@ func validateRecipients(recipients []string) object {
 type preparedSubmission struct {
 	key        string
 	legacyKey  string
+	messageID  string
 	recipients []string
 	wire       []byte
 	transport  smtpTransport
@@ -141,7 +142,7 @@ func prepareSubmission(raw []byte, identity string, explicit []string) (prepared
 		return preparedSubmission{}, failure
 	}
 	digest := sha256.Sum256(raw)
-	prepared := preparedSubmission{key: "c-" + hex.EncodeToString(digest[:]), recipients: recipients, wire: raw}
+	prepared := preparedSubmission{key: "c-" + hex.EncodeToString(digest[:]), recipients: recipients, wire: raw, messageID: header.Get("Message-Id")}
 	// Read reservations written before the ledger used complete message bytes.
 	if match := gatewayMessageID.FindStringSubmatch(header.Get("Message-Id")); match != nil {
 		prepared.legacyKey = match[1]

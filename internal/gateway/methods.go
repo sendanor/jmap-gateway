@@ -185,11 +185,22 @@ func submissionObject(entry submissionRecord) object {
 			deliveryStatus[recipient] = object{"smtpReply": reply, "delivered": "unknown", "displayed": "unknown"}
 		}
 	}
-	reportIDs := make([]string, 0, len(entry.DeliveryReports))
+	dsnIDs, mdnIDs := []string{}, []string{}
 	for _, report := range entry.DeliveryReports {
-		reportIDs = append(reportIDs, report.BlobID)
+		if report.MDN {
+			mdnIDs = append(mdnIDs, report.BlobID)
+		} else {
+			dsnIDs = append(dsnIDs, report.BlobID)
+		}
 		for recipient, outcome := range report.Outcomes {
-			if status, ok := deliveryStatus[recipient].(object); ok && status["delivered"] == "unknown" && outcome.Delivered != "" {
+			status, ok := deliveryStatus[recipient].(object)
+			if !ok {
+				continue
+			}
+			if outcome.Displayed {
+				status["displayed"] = "yes"
+			}
+			if status["delivered"] == "unknown" && outcome.Delivered != "" {
 				status["delivered"] = outcome.Delivered
 				if outcome.Reply != "" {
 					status["smtpReply"] = outcome.Reply
@@ -203,7 +214,7 @@ func submissionObject(entry submissionRecord) object {
 		"envelope": object{
 			"mailFrom": object{"email": entry.From, "parameters": dsn.sender()},
 			"rcptTo":   recipients,
-		}, "undoStatus": "final", "deliveryStatus": deliveryStatus, "dsnBlobIds": reportIDs, "mdnBlobIds": []string{},
+		}, "undoStatus": "final", "deliveryStatus": deliveryStatus, "dsnBlobIds": dsnIDs, "mdnBlobIds": mdnIDs,
 	}
 }
 
@@ -607,8 +618,11 @@ func (op *operation) submit(raw json.RawMessage) (string, object) {
 	}
 	entry := submissionRecord{ID: "s-" + randomID(), EmailID: id, ThreadID: email.ThreadID, IdentityID: selectedID,
 		From: identity.Email, Recipients: prepared.recipients, DSN: dsn, SendAt: time.Now().UTC(), Status: "pending"}
-	if dsn != nil && op.g.config.SMTPDeliveryReportMailbox != "" {
-		entry.ReportKey = "jmap-" + op.g.signCursor("dsn:"+entry.ID)
+	if op.g.config.SMTPDeliveryReportMailbox != "" {
+		entry.MessageIDKey = reportMessageIDKey(prepared.messageID)
+		if dsn != nil {
+			entry.ReportKey = "jmap-" + op.g.signCursor("dsn:"+entry.ID)
+		}
 	}
 	l.records[prepared.key] = entry
 	if l.save() != nil {

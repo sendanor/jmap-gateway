@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/mail"
 	"os"
 	"reflect"
 	"strings"
@@ -23,6 +24,11 @@ func reportFixture(envid, recipients string) string {
 		recipients + "\r\n--test--\r\n"
 }
 
+func parseDeliveryReport(raw []byte) (string, map[string]reportOutcome) {
+	_, body := readReport(raw)
+	return parseDeliveryFields(body)
+}
+
 func TestDeliveryReportParsing(t *testing.T) {
 	recipients := "Original-Recipient: rfc822; " + reportRecipient + "\r\n" +
 		"Final-Recipient: rfc822; forwarded@example.test\r\nAction: delivered\r\nStatus: 2.0.0\r\n" +
@@ -35,8 +41,8 @@ func TestDeliveryReportParsing(t *testing.T) {
 	raw := reportFixture("track", recipients)
 	envid, outcomes := parseDeliveryReport([]byte(raw))
 	if envid != "track" || !reflect.DeepEqual(outcomes, map[string]reportOutcome{
-		reportRecipient:       {"yes", "250 2.0.0 Delivered"},
-		"second@example.test": {"no", "550 5.1.1 Missing"},
+		reportRecipient:       {Delivered: "yes", Reply: "250 2.0.0 Delivered"},
+		"second@example.test": {Delivered: "no", Reply: "550 5.1.1 Missing"},
 		"third@example.test":  {},
 	}) {
 		t.Fatalf("unexpected report result: %s %v", envid, outcomes)
@@ -73,6 +79,42 @@ func (s reportFolderSession) Select(name string, options *imap.SelectOptions) (*
 type reportLiteral struct{ *strings.Reader }
 
 func (r reportLiteral) Size() int64 { return r.Reader.Size() }
+
+func mdnFixture(id, recipient, disposition string) string {
+	fields := "Final-Recipient: rfc822; " + recipient + "\r\nOriginal-Message-ID: " + id +
+		"\r\nDisposition: manual-action/MDN-sent-manually; " + disposition + "\r\n"
+	return strings.ReplaceAll(strings.Replace(reportFixture("unused", fields),
+		"Original-Envelope-Id: unused\r\nReporting-MTA: dns; relay.example.test\r\n\r\n", "", 1),
+		"delivery-status", "disposition-notification")
+}
+
+func TestMDNFields(t *testing.T) {
+	const id = "<sample@example.test>"
+	raw := mdnFixture(id, reportRecipient, "DISPLAYED")
+	for _, test := range []string{
+		strings.Replace(raw, "Final-Recipient:", "X-Missing-Recipient:", 1),
+		strings.Replace(raw, "Final-Recipient: rfc822;", "Final-Recipient: unknown;", 1),
+		strings.Replace(raw, id, "sample@example.test", 1),
+		strings.Replace(raw, id, "<invalid>", 1),
+		strings.Replace(raw, "manual-action", "invalid-action", 1),
+		strings.Replace(raw, "MDN-sent-manually", "invalid-mode", 1),
+		strings.Replace(raw, "DISPLAYED", "invalid-disposition", 1),
+		strings.Replace(raw, "DISPLAYED", "DISPLAYED\r\nDisposition: manual-action/MDN-sent-manually; deleted", 1),
+	} {
+		_, fields := readReport([]byte(test))
+		if key, outcomes := parseDispositionFields(fields); key != "" || outcomes != nil {
+			t.Fatalf("malformed MDN produced an outcome: %v", outcomes)
+		}
+	}
+	for _, disposition := range []string{"displayed", "deleted", "dispatched", "processed"} {
+		kind, fields := readReport([]byte(mdnFixture(id, reportRecipient, disposition)))
+		key, outcomes := parseDispositionFields(fields)
+		if kind != "disposition-notification" || key != reportMessageIDKey(id) ||
+			!reflect.DeepEqual(outcomes, map[string]reportOutcome{reportRecipient: {Displayed: disposition == "displayed"}}) {
+			t.Fatalf("unexpected MDN outcome: %s %s %v", kind, key, outcomes)
+		}
+	}
+}
 
 func TestDeliveryReportCorrelation(t *testing.T) {
 	cfg := testConfig(t)
@@ -112,6 +154,11 @@ func TestDeliveryReportCorrelation(t *testing.T) {
 	if err := <-relay.done; err != nil {
 		t.Fatal(err)
 	}
+	wire, err := mail.ReadMessage(strings.NewReader(<-relay.received))
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageID := wire.Header.Get("Message-Id")
 	prefix := "FROM:<" + cfg.IdentityEmail + "> ENVID="
 	key, ok := strings.CutPrefix(<-relay.mailFrom, prefix)
 	if !ok || !strings.HasPrefix(key, "jmap-") {
@@ -184,6 +231,40 @@ func TestDeliveryReportCorrelation(t *testing.T) {
 	if response.Code != 200 || response.Body.String() != failed {
 		t.Fatalf("delivery report download returned %d", response.Code)
 	}
+	suppressed := mdnFixture(messageID, reportRecipient, "displayed")
+	ambiguous := mdnFixture("<duplicate@example.test>", reportRecipient, "displayed")
+	g.ledger.records["other"] = submissionRecord{Status: "pending", MessageIDKey: reportMessageIDKey("<duplicate@example.test>")}
+	g.ledger.records["duplicate"] = submissionRecord{Status: "accepted", MessageIDKey: reportMessageIDKey("<duplicate@example.test>")}
+	appendReport("Plain", ambiguous, now.Add(3*time.Minute))
+	if _, current := get(); !reflect.DeepEqual(current, row) {
+		t.Fatal("an ambiguous Message-ID changed submission state")
+	}
+	// The duplicate reservation was rejected before delivery.
+	delete(g.ledger.records, "other")
+	delete(g.ledger.records, "duplicate")
+	appendReport("INBOX", suppressed, now)
+	appendReport("Plain", mdnFixture(messageID, "other@example.test", "displayed"), now.Add(4*time.Minute))
+	deleted := mdnFixture(messageID, reportRecipient, "deleted")
+	appendReport("Plain", deleted, now.Add(5*time.Minute))
+	displayState, deletedRow := get()
+	if len(deletedRow["mdnBlobIds"].([]any)) != 1 || deletedRow["deliveryStatus"].(map[string]any)[reportRecipient].(map[string]any)["displayed"] != "unknown" {
+		t.Fatalf("unexpected deleted disposition: %v", deletedRow)
+	}
+	appendReport("Plain", suppressed, now.Add(6*time.Minute))
+	delta := call("EmailSubmission/changes", object{"sinceState": displayState})
+	if !reflect.DeepEqual(delta["updated"], []any{submission}) {
+		t.Fatalf("missing MDN submission delta: %v", delta)
+	}
+	state, row = get()
+	status := row["deliveryStatus"].(map[string]any)[reportRecipient].(map[string]any)
+	mdnIDs := row["mdnBlobIds"].([]any)
+	if len(mdnIDs) != 2 || status["displayed"] != "yes" || status["delivered"] != "no" {
+		t.Fatalf("unexpected MDN submission result: %v", row)
+	}
+	response = gatewayRequest(g, "GET", "/download/"+cfg.AccountID+"/"+mdnIDs[1].(string)+"/report.eml", cfg.Token, nil)
+	if response.Code != 200 || response.Body.String() != suppressed {
+		t.Fatalf("disposition report download returned %d", response.Code)
+	}
 	reopen()
 	after, saved := get()
 	if after != state || !reflect.DeepEqual(saved, row) {
@@ -209,5 +290,15 @@ func TestDeliveryReportMissingSourceOrBudget(t *testing.T) {
 		if len(g.ledger.records["key"].DeliveryReports) != 0 {
 			t.Fatal("recorded an unavailable delivery report")
 		}
+	}
+}
+
+func TestMDNWithoutStoredReply(t *testing.T) {
+	entry := submissionRecord{DeliveryReports: []submissionReport{{
+		MDN: true, BlobID: "b-report", Outcomes: map[string]reportOutcome{reportRecipient: {Displayed: true}},
+	}}}
+	row := submissionObject(entry)
+	if !reflect.DeepEqual(row["mdnBlobIds"], []string{"b-report"}) || row["deliveryStatus"].(object) != nil {
+		t.Fatalf("report fabricated SMTP reply evidence: %v", row)
 	}
 }
